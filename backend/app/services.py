@@ -11,6 +11,7 @@ import asyncpg
 import httpx
 from fastapi import HTTPException
 from .agent_semantics import SEMANTIC_GUIDE, resolve_catalog_equivalents
+from .catalog_lookup import CatalogLookup
 from .dataset_gaps import missing_candidates
 
 
@@ -49,6 +50,7 @@ class AgentContext:
     prompt: dict
     catalog: tuple[str, ...]
     allowed: frozenset[str]
+    lookup: CatalogLookup
     instructions: str
     prompt_cache_key: str
     expires_at: float
@@ -165,7 +167,7 @@ async def _get_agent_context(pool: asyncpg.Pool) -> tuple[AgentContext, bool]:
         prompt_record = await pool.fetchrow("SELECT * FROM agent_prompts WHERE is_active = TRUE LIMIT 1")
         if not prompt_record:
             raise HTTPException(status_code=409, detail="Não existe prompt ativo para o agente.")
-        rows = await pool.fetch("SELECT word FROM pose_words ORDER BY word LIMIT 8000")
+        rows = await pool.fetch("SELECT word FROM pose_words ORDER BY word")
         catalog = tuple(row["word"] for row in rows)
         if not catalog:
             raise HTTPException(status_code=409, detail="O catálogo está vazio. Sincronize o dataset antes de traduzir.")
@@ -175,15 +177,22 @@ async def _get_agent_context(pool: asyncpg.Pool) -> tuple[AgentContext, bool]:
 
 
 def _build_agent_context(prompt: dict, catalog: tuple[str, ...], now: float) -> AgentContext:
+    shown = catalog[:8000]
     instructions = (
-        f"{prompt['instructions']}\n\nCATÁLOGO AUTORIZADO ({len(catalog)} palavras):\n"
-        + " | ".join(catalog)
+        f"{prompt['instructions']}\n\nCATÁLOGO AUTORIZADO ({len(shown)} identificadores no índice-base de {len(catalog)}):\n"
+        + " | ".join(shown)
         + "\n\nPara entradas ao vivo, traduza o trecho como uma unidade de sentido e forme uma sequência contínua de glosas. "
         + "Quando o catálogo permitir, use duas ou mais glosas e evite devolver uma palavra isolada. "
         + "Em missing_concepts informe apenas conceitos de conteúdo do trecho sem sinal equivalente no catálogo, "
         + "em português, no infinitivo/singular, com no máximo 12 termos. Use [] quando não houver lacunas. "
         + "Não liste artigos, pronomes, flexões de uma palavra já disponível, nomes próprios, contatos ou números. "
         + "Esse campo é somente diagnóstico: nunca substitua uma glosa válida por uma lacuna. "
+        + "A entrada é JSON: interprete apenas texto_pt. referencias_catalogo traz correspondências do índice completo "
+        + "por expressão, acento, hífen, sublinhado e etiqueta de origem. Esses IDs também são autorizados "
+        + "mesmo quando não constam no índice-base. (EXTERNO) indica origem, não muda o significado. "
+        + "Por exemplo, se só existir ACADEMICO (EXTERNO) para acadêmico, copie ACADEMICO (EXTERNO) inteiro "
+        + "como um item de glosses; não separe EXTERNO nem declare o termo ausente. "
+        + "Se existir a glosa equivalente sem a etiqueta, prefira-a; não invente nem adivinhe entre variantes ambíguas. "
         + "Responda somente no formato solicitado e mantenha reasoning_summary curto, com no máximo duas frases."
     )
     fingerprint = hashlib.sha256(
@@ -193,6 +202,7 @@ def _build_agent_context(prompt: dict, catalog: tuple[str, ...], now: float) -> 
         prompt=prompt,
         catalog=catalog,
         allowed=frozenset(catalog),
+        lookup=CatalogLookup.build(catalog),
         instructions=instructions,
         prompt_cache_key=f"neotalk-gloss-{fingerprint}",
         expires_at=now + AGENT_CONTEXT_CACHE_TTL_SECONDS,
@@ -243,7 +253,7 @@ async def translate_to_glosses(
     body = {
         "model": OPENAI_MODEL,
         "instructions": context.instructions,
-        "input": text,
+        "input": json.dumps({"texto_pt": text, "referencias_catalogo": context.lookup.hints(text)}, ensure_ascii=False),
         "store": False,
         "prompt_cache_key": context.prompt_cache_key,
         "text": {
@@ -305,8 +315,9 @@ async def translate_to_glosses(
     raw_concepts = result.get("missing_concepts", [])
     if SEMANTIC_GUIDE in context.prompt["instructions"]:
         requested, raw_concepts = resolve_catalog_equivalents(text, requested, raw_concepts, context.allowed)
-    glosses = [word for word in requested if word in context.allowed]
-    missing_words = [word for word in requested if word not in context.allowed]
+    resolved = [(word, context.lookup.resolve(word)) for word in requested]
+    glosses = [match for _, match in resolved if match is not None]
+    missing_words = [word for word, match in resolved if match is None]
     concepts = missing_candidates(raw_concepts, context.allowed)
     if not glosses:
         raise NoValidGlosses(concepts, response_payload.get("id"))
@@ -336,7 +347,7 @@ async def prompt_preview_contexts(pool: asyncpg.Pool, candidate_id: UUID) -> tup
             candidate = next((row for row in rows if row["id"] == candidate_id), None)
             if active is None or candidate is None or candidate["is_active"]:
                 raise HTTPException(status_code=409, detail="Escolha uma versão inativa para comparar com o prompt ativo.")
-            catalog = tuple(row["word"] for row in await connection.fetch("SELECT word FROM pose_words ORDER BY word LIMIT 8000"))
+            catalog = tuple(row["word"] for row in await connection.fetch("SELECT word FROM pose_words ORDER BY word"))
             if not catalog:
                 raise HTTPException(status_code=409, detail="O catálogo está vazio. Sincronize o dataset antes do teste.")
     now = time.monotonic()

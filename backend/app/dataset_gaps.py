@@ -6,12 +6,14 @@ import logging
 import re
 import unicodedata
 from collections import Counter
+from collections.abc import Iterable
 from uuid import UUID
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from .auth import CurrentUser, admin_user
+from .catalog_lookup import lexical_label
 from .database import get_pool
 
 log = logging.getLogger(__name__)
@@ -62,6 +64,10 @@ def term_key(value: str) -> str:
     return "_".join("".join(c for c in value if not unicodedata.combining(c)).replace("-", " ").replace("_", " ").split())
 
 
+def catalog_keys(catalog: Iterable[str]) -> set[str]:
+    return {term_key(label) for word in catalog for label in (word, lexical_label(word))}
+
+
 # Don't extract alphabetic fragments out of URLs, e-mail addresses or identifiers.
 PRIVATE_OR_MIXED = re.compile(r"(?i)(?:\S*[@/\\\d]\S*|\S*\.[a-z]{2,}(?=\W|$)\S*)")
 WORD = re.compile(r"[^\W\d_]+", re.UNICODE)
@@ -69,7 +75,7 @@ WORD = re.compile(r"[^\W\d_]+", re.UNICODE)
 
 def measure_vocabulary(text: str, catalog: list[str]) -> tuple[int, int, dict[str, tuple[str, int]]]:
     """Count spoken word occurrences, longest matching catalog expression first."""
-    entries = {tuple(term_key(word).split("_")) for word in catalog if term_key(word)}
+    entries = {tuple(key.split("_")) for key in catalog_keys(catalog) if key}
     longest = max(map(len, entries), default=1)
     checked = covered = 0
     counts: Counter[str] = Counter()
@@ -124,7 +130,7 @@ def missing_candidates(values: object, catalog: frozenset[str]) -> list[str]:
     """Model-reported gaps are suggestions for QA, not proven absent concepts."""
     if not isinstance(values, list):
         return []
-    allowed = {term_key(word) for word in catalog}
+    allowed = catalog_keys(catalog)
     stop = {term_key(word) for word in STOP_WORDS}
     found = {}
     for value in values[:12]:
@@ -208,7 +214,7 @@ async def export_missing_terms(
     _: CurrentUser = Depends(admin_user),
 ) -> Response:
     catalog = await pool.fetch("SELECT word FROM pose_words")
-    rows = await query_missing_terms(pool, [term_key(row["word"]) for row in catalog],
+    rows = await query_missing_terms(pool, sorted(catalog_keys(row["word"] for row in catalog)),
                                     search, observed_live, EXPORT_LIMIT + 1, 0)
     if len(rows) > EXPORT_LIMIT:
         raise HTTPException(422, detail="A lista é muito grande. Use a busca para limitar a exportação.")
@@ -247,7 +253,7 @@ async def list_missing_terms(
 ) -> dict:
     # Compare against the current synchronized catalog, not the agent's TTL cache.
     catalog = await pool.fetch("SELECT word FROM pose_words")
-    available = [term_key(row["word"]) for row in catalog]
+    available = sorted(catalog_keys(row["word"] for row in catalog))
     rows = await query_missing_terms(pool, available, search, observed_live, page_size, (page-1)*page_size)
     result = {"items": [{k:v for k,v in dict(row).items() if k != "total"} for row in rows],
               "page": page, "page_size": page_size, "has_next": bool(rows and rows[0]["total"] > page*page_size)}

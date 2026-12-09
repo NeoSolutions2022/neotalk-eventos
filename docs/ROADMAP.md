@@ -1,5 +1,11 @@
 # Roadmap da plataforma NeoTalk
 
+## Busca no dataset · candidata local
+
+- Indexar todo o snapshot de poses; manter até 8 mil IDs como contexto-base do modelo e acrescentar até 32 correspondências lexicais por frase vindas do índice completo. Isso remove o corte na busca literal, não torna a recuperação de sinônimos sem correspondência lexical exaustiva acima de 8 mil.
+- Buscar por acentos, hífen, sublinhado e etiqueta final `(EXTERNO)`. Usar o identificador cadastrado, preferir a entrada sem etiqueta em equivalências inequívocas e não trocar variantes numeradas automaticamente. O painel de lacunas também reconhece a forma-base de glosas externas.
+- A execução depende de atualizar e verificar a API de sinais além da plataforma. No teste contra a API atual, `EU ACRÉSCIMO (EXTERNO)` gerou um arquivo, mas retornou `eu.pose` seguido de letras, não `acréscimo (externo).pose`. O checkout da API tem uma correção de pré-processamento que preserva a etiqueta para o resolvedor de arquivos; confirmar a fonte da implantação e repetir o teste de execução antes de liberar.
+
 Revisão: 08/12/2026. Prioridades e prazos abaixo são propostas. Problema relatado, correção em código e validação em produção são estados diferentes.
 
 **Pagamentos/Efí — concluído, conforme atualização da equipe.** Retorno ao backlog apenas para incidentes ou novos requisitos. **Vinícius — em Qualidade**, com foco em validar casos, revisar a sinalização e converter achados em critérios de aceite. Demais frentes sem responsável confirmado.
