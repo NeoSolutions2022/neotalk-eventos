@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from httpx import Response
 
+from app.agent_spelling import resolve_playback
 from app.catalog_lookup import CatalogLookup
 from app.dataset_gaps import measure_vocabulary, missing_candidates
 from app.services import _build_agent_context, translate_to_glosses
@@ -32,8 +33,31 @@ class CatalogLookupTests(unittest.TestCase):
         self.assertEqual(measure_vocabulary("Acadêmico. Bom dia!", catalog), (3, 3, {}))
         self.assertEqual(missing_candidates(["acadêmico", "bom dia", "inesperado"], frozenset(catalog)), ["INESPERADO"])
 
+    def test_spelling_keeps_order_and_a_known_external_sign_wins(self):
+        lookup = CatalogLookup.build(("EU", "ACADEMICO (EXTERNO)", "ESTUDAR"))
+        playback, gaps = resolve_playback(
+            "Eu estudo química acadêmica. Acadêmico. Não usar contato@site.test.",
+            ["EU", "ESTUDAR", "SOLETRAR: QUIMICA", "SOLETRAR: ACADÊMICO", "SOLETRAR: CONTATO", "FABRICADO"],
+            lookup,
+        )
+        self.assertEqual(playback, ["EU", "ESTUDAR", "QUÍMICA (SOLETRAR)", "ACADEMICO (EXTERNO)"])
+        self.assertEqual(gaps, ["QUIMICA", "CONTATO", "FABRICADO"])
+
+    def test_ambiguous_catalog_entry_is_not_treated_as_absent(self):
+        lookup = CatalogLookup.build(("AÇÃO (EXTERNO)", "ACAO (EXTERNO)"))
+        self.assertEqual(resolve_playback("Ação", ["SOLETRAR: AÇÃO"], lookup)[0], [])
+
 
 class AgentCatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_agent_only_gap_still_emits_the_spelling_request(self):
+        context = _build_agent_context({"id": "test", "version": 1, "instructions": "Prompt."}, ("EU",), 0)
+        result = {"glosses": [], "missing_concepts": ["zodíaco"], "reasoning_summary": ""}
+        response = Response(200, json={"output": [{"content": [{"type": "output_text", "text": json.dumps(result)}]}]})
+        with patch("app.services.OPENAI_API_KEY", "fixture"), patch("app.services.httpx.AsyncClient.post", AsyncMock(return_value=response)):
+            translated = await translate_to_glosses(AsyncMock(), "Zodíaco!", context=context)
+        self.assertEqual(translated["gloss_text"], "ZODÍACO (SOLETRAR)")
+        self.assertEqual(translated["missing_concepts"], ["ZODÍACO"])
+
     async def test_provider_sees_gloss_beyond_static_window_and_gets_exact_pose_id(self):
         catalog = tuple(f"ENTRADA {i:05d}" for i in range(20_000)) + ("EU", "ZODÍACO (EXTERNO)")
         context = _build_agent_context({"id": "test", "version": 3, "instructions": "Prompt existente."}, catalog, 0)

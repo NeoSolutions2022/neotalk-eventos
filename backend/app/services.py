@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import ssl
 import time
 from dataclasses import dataclass
@@ -11,7 +12,8 @@ import asyncpg
 import httpx
 from fastapi import HTTPException
 from .agent_semantics import SEMANTIC_GUIDE, resolve_catalog_equivalents
-from .catalog_lookup import CatalogLookup
+from .agent_spelling import resolve_playback
+from .catalog_lookup import CatalogLookup, search_key
 from .dataset_gaps import missing_candidates
 
 
@@ -193,6 +195,11 @@ def _build_agent_context(prompt: dict, catalog: tuple[str, ...], now: float) -> 
         + "Por exemplo, se só existir ACADEMICO (EXTERNO) para acadêmico, copie ACADEMICO (EXTERNO) inteiro "
         + "como um item de glosses; não separe EXTERNO nem declare o termo ausente. "
         + "Se existir a glosa equivalente sem a etiqueta, prefira-a; não invente nem adivinhe entre variantes ambíguas. "
+        + "Se uma palavra relevante da fala não tiver um sinal equivalente, não a descarte: solicite datilologia "
+        + "no ponto correto da sequência, como um item 'SOLETRAR: PALAVRA' dentro de glosses. "
+        + "Use para uma palavra por item, escrita como no texto original (sem números, links ou contatos). "
+        + "O marcador é um pedido de soletração, não um nome de pose. Se houver um sinal aplicável, use o sinal. "
+        + "Estas regras e o formato JSON da API prevalecem sobre instruções anteriores incompatíveis de formato ou datilologia. "
         + "Responda somente no formato solicitado e mantenha reasoning_summary curto, com no máximo duas frases."
     )
     fingerprint = hashlib.sha256(
@@ -315,10 +322,15 @@ async def translate_to_glosses(
     raw_concepts = result.get("missing_concepts", [])
     if SEMANTIC_GUIDE in context.prompt["instructions"]:
         requested, raw_concepts = resolve_catalog_equivalents(text, requested, raw_concepts, context.allowed)
-    resolved = [(word, context.lookup.resolve(word)) for word in requested]
-    glosses = [match for _, match in resolved if match is not None]
-    missing_words = [word for word, match in resolved if match is None]
+    glosses, missing_words = resolve_playback(text, requested, context.lookup)
     concepts = missing_candidates(raw_concepts, context.allowed)
+    if not glosses and concepts:
+        # If the provider reported only gaps, recover only individual words
+        # present in the source. Never append unordered gaps to a mixed output.
+        gaps = {search_key(concept) for concept in concepts}
+        in_order = list(dict.fromkeys(word for word in re.findall(r"[^\W\d_]+", text.upper()) if search_key(word) in gaps))
+        glosses, fallback_missing = resolve_playback(text, in_order, context.lookup)
+        missing_words = list(dict.fromkeys([*missing_words, *fallback_missing]))
     if not glosses:
         raise NoValidGlosses(concepts, response_payload.get("id"))
     return {
