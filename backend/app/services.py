@@ -2,12 +2,15 @@ import asyncio
 import hashlib
 import json
 import os
+import ssl
 import time
 from dataclasses import dataclass
+from uuid import UUID
 
 import asyncpg
 import httpx
 from fastapi import HTTPException
+from .agent_semantics import SEMANTIC_GUIDE, resolve_catalog_equivalents
 from .dataset_gaps import missing_candidates
 
 
@@ -167,30 +170,33 @@ async def _get_agent_context(pool: asyncpg.Pool) -> tuple[AgentContext, bool]:
         if not catalog:
             raise HTTPException(status_code=409, detail="O catálogo está vazio. Sincronize o dataset antes de traduzir.")
 
-        prompt = dict(prompt_record)
-        instructions = (
-            f"{prompt['instructions']}\n\nCATÁLOGO AUTORIZADO ({len(catalog)} palavras):\n"
-            + " | ".join(catalog)
-            + "\n\nPara entradas ao vivo, traduza o trecho como uma unidade de sentido e forme uma sequência contínua de glosas. "
-            + "Quando o catálogo permitir, use duas ou mais glosas e evite devolver uma palavra isolada. "
-            + "Em missing_concepts informe apenas conceitos de conteúdo do trecho sem sinal equivalente no catálogo, "
-            + "em português, no infinitivo/singular, com no máximo 12 termos. Use [] quando não houver lacunas. "
-            + "Não liste artigos, pronomes, flexões de uma palavra já disponível, nomes próprios, contatos ou números. "
-            + "Esse campo é somente diagnóstico: nunca substitua uma glosa válida por uma lacuna. "
-            + "Responda somente no formato solicitado e mantenha reasoning_summary curto, com no máximo duas frases."
-        )
-        fingerprint = hashlib.sha256(
-            f"{prompt['id']}:{prompt['version']}:{instructions}".encode("utf-8")
-        ).hexdigest()[:32]
-        _agent_context_cache = AgentContext(
-            prompt=prompt,
-            catalog=catalog,
-            allowed=frozenset(catalog),
-            instructions=instructions,
-            prompt_cache_key=f"neotalk-gloss-{fingerprint}",
-            expires_at=now + AGENT_CONTEXT_CACHE_TTL_SECONDS,
-        )
+        _agent_context_cache = _build_agent_context(dict(prompt_record), catalog, now)
         return _agent_context_cache, False
+
+
+def _build_agent_context(prompt: dict, catalog: tuple[str, ...], now: float) -> AgentContext:
+    instructions = (
+        f"{prompt['instructions']}\n\nCATÁLOGO AUTORIZADO ({len(catalog)} palavras):\n"
+        + " | ".join(catalog)
+        + "\n\nPara entradas ao vivo, traduza o trecho como uma unidade de sentido e forme uma sequência contínua de glosas. "
+        + "Quando o catálogo permitir, use duas ou mais glosas e evite devolver uma palavra isolada. "
+        + "Em missing_concepts informe apenas conceitos de conteúdo do trecho sem sinal equivalente no catálogo, "
+        + "em português, no infinitivo/singular, com no máximo 12 termos. Use [] quando não houver lacunas. "
+        + "Não liste artigos, pronomes, flexões de uma palavra já disponível, nomes próprios, contatos ou números. "
+        + "Esse campo é somente diagnóstico: nunca substitua uma glosa válida por uma lacuna. "
+        + "Responda somente no formato solicitado e mantenha reasoning_summary curto, com no máximo duas frases."
+    )
+    fingerprint = hashlib.sha256(
+        f"{prompt['id']}:{prompt['version']}:{instructions}".encode("utf-8")
+    ).hexdigest()[:32]
+    return AgentContext(
+        prompt=prompt,
+        catalog=catalog,
+        allowed=frozenset(catalog),
+        instructions=instructions,
+        prompt_cache_key=f"neotalk-gloss-{fingerprint}",
+        expires_at=now + AGENT_CONTEXT_CACHE_TTL_SECONDS,
+    )
 
 
 def _output_text(payload: dict) -> str:
@@ -227,10 +233,13 @@ def _openai_error_message(response: httpx.Response) -> str:
         return "Falha ao consultar o agente GPT."
 
 
-async def translate_to_glosses(pool: asyncpg.Pool, text: str) -> dict:
+async def translate_to_glosses(
+    pool: asyncpg.Pool, text: str, *, context: AgentContext | None = None,
+    tls_context: ssl.SSLContext | None = None,
+) -> dict:
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY não configurada no backend.")
-    context, context_cache_hit = await _get_agent_context(pool)
+    context, context_cache_hit = await _get_agent_context(pool) if context is None else (context, False)
     body = {
         "model": OPENAI_MODEL,
         "instructions": context.instructions,
@@ -265,7 +274,7 @@ async def translate_to_glosses(pool: asyncpg.Pool, text: str) -> dict:
         OPENAI_MAX_OUTPUT_TOKENS,
         max(OPENAI_RETRY_MAX_OUTPUT_TOKENS, OPENAI_MAX_OUTPUT_TOKENS * 2),
     )
-    async with httpx.AsyncClient(timeout=NEOTALK_API_TIMEOUT_SECONDS) as client:
+    async with httpx.AsyncClient(timeout=NEOTALK_API_TIMEOUT_SECONDS, verify=tls_context or True) as client:
         for attempt, max_output_tokens in enumerate(token_limits):
             response = await client.post(
                 f"{OPENAI_BASE_URL}/responses",
@@ -293,9 +302,12 @@ async def translate_to_glosses(pool: asyncpg.Pool, text: str) -> dict:
     if response_payload is None or result is None:
         raise HTTPException(status_code=502, detail="O agente não concluiu a tradução.")
     requested = [str(word).strip().upper() for word in result.get("glosses", []) if str(word).strip()]
+    raw_concepts = result.get("missing_concepts", [])
+    if SEMANTIC_GUIDE in context.prompt["instructions"]:
+        requested, raw_concepts = resolve_catalog_equivalents(text, requested, raw_concepts, context.allowed)
     glosses = [word for word in requested if word in context.allowed]
     missing_words = [word for word in requested if word not in context.allowed]
-    concepts = missing_candidates(result.get("missing_concepts", []), context.allowed)
+    concepts = missing_candidates(raw_concepts, context.allowed)
     if not glosses:
         raise NoValidGlosses(concepts, response_payload.get("id"))
     return {
@@ -313,6 +325,22 @@ async def translate_to_glosses(pool: asyncpg.Pool, text: str) -> dict:
         "context_cache_hit": context_cache_hit,
         "cached_input_tokens": ((response_payload.get("usage") or {}).get("input_tokens_details") or {}).get("cached_tokens", 0),
     }
+
+
+async def prompt_preview_contexts(pool: asyncpg.Pool, candidate_id: UUID) -> tuple[AgentContext, AgentContext]:
+    # Use one catalog snapshot for both comparisons without touching the live cache.
+    async with pool.acquire() as connection:
+        async with connection.transaction(isolation="repeatable_read", readonly=True):
+            rows = await connection.fetch("SELECT * FROM agent_prompts WHERE is_active OR id = $1", candidate_id)
+            active = next((row for row in rows if row["is_active"]), None)
+            candidate = next((row for row in rows if row["id"] == candidate_id), None)
+            if active is None or candidate is None or candidate["is_active"]:
+                raise HTTPException(status_code=409, detail="Escolha uma versão inativa para comparar com o prompt ativo.")
+            catalog = tuple(row["word"] for row in await connection.fetch("SELECT word FROM pose_words ORDER BY word LIMIT 8000"))
+            if not catalog:
+                raise HTTPException(status_code=409, detail="O catálogo está vazio. Sincronize o dataset antes do teste.")
+    now = time.monotonic()
+    return _build_agent_context(dict(active), catalog, now), _build_agent_context(dict(candidate), catalog, now)
 
 
 async def submit_video(gloss_text: str) -> str:

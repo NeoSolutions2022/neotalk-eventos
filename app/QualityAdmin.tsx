@@ -6,6 +6,8 @@ import { API_BASE, ApiError, apiRequest } from "./apiClient";
 import DatasetGaps from "./DatasetGaps";
 
 type Prompt = { id: string; name: string; instructions: string; version: number; is_active: boolean; created_at: string };
+type PromptPreview = { prompt_version: number; glosses: string[]; missing_concepts: string[]; agent_latency_ms?: number };
+type PromptComparison = { active: PromptPreview; candidate: PromptPreview };
 type AvatarId = "lia" | "asuna" | "elia";
 type Integrations = { neotalk_configured: boolean; openai_configured: boolean; openai_model: string; dataset_words: number; active_prompt?: { id: string; name: string; version: number } };
 type QualityRun = {
@@ -56,6 +58,9 @@ export default function QualityAdmin({ showToast }: { showToast: (message: strin
   const [integrations, setIntegrations] = useState<Integrations | null>(null);
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [instructions, setInstructions] = useState("");
+  const [candidateId, setCandidateId] = useState("");
+  const [promptComparison, setPromptComparison] = useState<PromptComparison | null>(null);
+  const [promptBusy, setPromptBusy] = useState(false);
   const [words, setWords] = useState<string[]>([]);
   const [history, setHistory] = useState<QualityRun[]>([]);
   const [wordSearch, setWordSearch] = useState("");
@@ -308,17 +313,36 @@ export default function QualityAdmin({ showToast }: { showToast: (message: strin
     }
   };
 
-  const savePrompt = async () => {
+  const managePrompt = async (action: "save" | "semantic-candidate" | "compare" | "activate") => {
     setError("");
+    setPromptBusy(true);
+    setPromptComparison(null);
     try {
-      await api<Prompt>("/admin/prompts", {
-        method: "POST",
-        body: JSON.stringify({ name: "Tradutor Libras", instructions, activate: true }),
-      });
-      showToast("Nova versão do prompt ativada");
+      if (action === "compare") {
+        setPromptComparison(await api<PromptComparison>(`/admin/prompts/${candidateId}/compare`, {
+          method: "POST", body: JSON.stringify({ text: phrase.trim() }),
+        }));
+        return;
+      }
+      if (action === "activate") {
+        await api<Prompt>(`/admin/prompts/${candidateId}/activate`, { method: "POST" });
+        setCandidateId("");
+        showToast("Versão ativada. A anterior continua no histórico.");
+      } else {
+        const candidate = action === "semantic-candidate"
+          ? await api<Prompt>("/admin/prompts/semantic-candidate", { method: "POST" })
+          : await api<Prompt>("/admin/prompts", {
+            method: "POST",
+            body: JSON.stringify({ name: prompts.find((item) => item.is_active)?.name ?? "Tradutor Libras", instructions, activate: false }),
+          });
+        setCandidateId(candidate.id);
+        showToast("Rascunho salvo. O prompt ativo não mudou.");
+      }
       await loadAdmin();
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Falha ao salvar prompt");
+      setError(reason instanceof Error ? reason.message : "Falha ao gerenciar prompt");
+    } finally {
+      setPromptBusy(false);
     }
   };
 
@@ -500,7 +524,30 @@ export default function QualityAdmin({ showToast }: { showToast: (message: strin
       <aside className="quality-sidebar">
         <DatasetGaps />
         <section><div className="quality-section-title"><div><b>Histórico de QA</b><small>Avaliações salvas mais recentes.</small></div><span>{history.length}</span></div><div className="quality-history">{history.length === 0 && <p className="quality-history-empty">Nenhuma avaliação salva ainda.</p>}{history.map((item) => <button key={item.id} className={run?.id === item.id ? "active" : ""} onClick={() => openHistoryRun(item)}><div><b>{item.source_text}</b><small>{new Date(item.created_at).toLocaleString("pt-BR")}</small></div><span>{item.rating_score} ★{item.rating_has_audio ? " · áudio" : item.rating_notes ? " · nota" : ""}</span></button>)}</div></section>
-        <section><div className="quality-section-title"><div><b>Prompt do agente</b><small>Editar cria e ativa uma nova versão.</small></div><span>v{integrations?.active_prompt?.version || "—"}</span></div><textarea rows={13} value={instructions} onChange={(event) => setInstructions(event.target.value)} /><button className="secondary wide" onClick={savePrompt} disabled={instructions.trim().length < 20}>Salvar e ativar versão</button><div className="prompt-history">{prompts.slice(0, 4).map((prompt) => <span key={prompt.id} className={prompt.is_active ? "active" : ""}>v{prompt.version} · {prompt.is_active ? "ativa" : new Date(prompt.created_at).toLocaleDateString("pt-BR")}</span>)}</div></section>
+        <section>
+          <div className="quality-section-title"><div><b>Prompt do agente</b><small>Compare versões sem alterar a sala ao vivo.</small></div><span>v{integrations?.active_prompt?.version || "—"}</span></div>
+          <textarea aria-label="Instruções do prompt" rows={13} value={instructions} onChange={(event) => setInstructions(event.target.value)} />
+          <button className="secondary wide" onClick={() => void managePrompt("save")} disabled={promptBusy || instructions.trim().length < 20}>Salvar rascunho</button>
+          <button className="secondary wide" onClick={() => void managePrompt("semantic-candidate")} disabled={promptBusy || !integrations?.active_prompt}>Criar revisão de siglas e expressões</button>
+          <label>Versão para comparar ou restaurar
+            <select value={candidateId} disabled={promptBusy} onChange={(event) => { setCandidateId(event.target.value); setPromptComparison(null); }}>
+              <option value="">Selecione uma versão</option>
+              {prompts.filter((item) => !item.is_active).map((item) => <option key={item.id} value={item.id}>{item.name} · v{item.version}</option>)}
+            </select>
+          </label>
+          <button className="secondary wide" onClick={() => void managePrompt("compare")} disabled={promptBusy || !candidateId || !phrase.trim()}>Comparar com a frase do laboratório</button>
+          <button className="secondary wide" disabled={promptBusy || !candidateId} onClick={() => {
+            if (window.confirm("Usar esta versão na sala ao vivo? A versão atual fica disponível para restauração.")) void managePrompt("activate");
+          }}>Ativar versão selecionada</button>
+          {promptComparison && <div aria-live="polite">
+            {([["Ativa", promptComparison.active], ["Selecionada", promptComparison.candidate]] as const).map(([label, item]) => <p key={label}>
+              <b>{label} · v{item.prompt_version}</b><br />
+              {item.glosses.join(" · ") || "Nenhuma glosa válida"}
+              {item.missing_concepts.length > 0 && <><br />Lacunas: {item.missing_concepts.join(", ")}</>}
+              {item.agent_latency_ms != null && <><br />Agente: {item.agent_latency_ms} ms</>}
+            </p>)}
+          </div>}
+        </section>
         <section><div className="quality-section-title"><div><b>Dataset .pose</b><small>{integrations?.dataset_words || 0} palavras autorizadas para o agente.</small></div><button className="link" onClick={syncDataset} disabled={syncing}>{syncing ? "Sincronizando…" : "Sincronizar"}</button></div><input placeholder="Buscar palavra" value={wordSearch} onChange={(event) => setWordSearch(event.target.value)} /><div className="word-cloud">{words.map((word) => <span key={word}>{word}</span>)}</div><button className="secondary wide quality-catalog-open" type="button" onClick={openCatalog}>Abrir catálogo completo e baixar PDF</button></section>
       </aside>
     </div>

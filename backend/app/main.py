@@ -1,14 +1,17 @@
+import asyncio
 import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import asyncpg
+import httpx
 from fastapi import BackgroundTasks, Cookie, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exception_handlers import http_exception_handler
 
 from .database import expire_stale_rooms, get_pool, lifespan
+from .agent_semantics import build_semantic_candidate
 from .dataset_pdf import build_dataset_pdf
 from .dataset_gaps import record_live_coverage, record_missing_terms, router as dataset_gaps_router
 from .auth import (
@@ -40,6 +43,7 @@ from .services import (
     check_video,
     integration_status,
     invalidate_agent_context_cache,
+    prompt_preview_contexts,
     submit_video,
     sync_pose_words,
     transcribe_audio,
@@ -307,6 +311,7 @@ async def list_prompts(pool: asyncpg.Pool = Depends(get_pool), _: CurrentUser = 
 async def create_prompt(payload: PromptCreate, pool: asyncpg.Pool = Depends(get_pool), _: CurrentUser = Depends(admin_csrf)) -> dict:
     async with pool.acquire() as connection:
         async with connection.transaction():
+            await connection.execute("SELECT pg_advisory_xact_lock(594113, 1)")
             version = await connection.fetchval(
                 "SELECT COALESCE(MAX(version), 0) + 1 FROM agent_prompts WHERE name = $1",
                 payload.name.strip(),
@@ -324,6 +329,54 @@ async def create_prompt(payload: PromptCreate, pool: asyncpg.Pool = Depends(get_
     if payload.activate:
         invalidate_agent_context_cache()
     return record_dict(row)
+
+
+@app.post("/api/v1/admin/prompts/semantic-candidate", status_code=status.HTTP_201_CREATED)
+async def create_semantic_candidate(pool: asyncpg.Pool = Depends(get_pool), _: CurrentUser = Depends(admin_csrf)) -> dict:
+    async with pool.acquire() as connection:
+        async with connection.transaction():
+            await connection.execute("SELECT pg_advisory_xact_lock(594113, 1)")
+            active = await connection.fetchrow("SELECT * FROM agent_prompts WHERE is_active")
+            if active is None:
+                raise HTTPException(status_code=409, detail="Não existe prompt ativo para servir de base.")
+            instructions = build_semantic_candidate(active["instructions"])
+            if instructions == active["instructions"]:
+                raise HTTPException(status_code=409, detail="O prompt ativo já inclui esta revisão.")
+            if len(instructions) > 20000:
+                raise HTTPException(status_code=409, detail="A candidata excede o limite de 20.000 caracteres.")
+            row = await connection.fetchrow(
+                "SELECT * FROM agent_prompts WHERE name = $1 AND instructions = $2 AND NOT is_active ORDER BY version DESC LIMIT 1",
+                active["name"], instructions,
+            )
+            if row is None:
+                row = await connection.fetchrow(
+                    """
+                    INSERT INTO agent_prompts (name, instructions, version)
+                    SELECT $1::varchar, $2, COALESCE(MAX(version), 0) + 1 FROM agent_prompts WHERE name = $1::varchar
+                    RETURNING *
+                    """,
+                    active["name"], instructions,
+                )
+    return record_dict(row)
+
+
+@app.post("/api/v1/admin/prompts/{prompt_id}/compare")
+async def compare_prompts(prompt_id: UUID, payload: QualityRunCreate, pool: asyncpg.Pool = Depends(get_pool), _: CurrentUser = Depends(admin_csrf)) -> dict:
+    active, candidate = await prompt_preview_contexts(pool, prompt_id)
+
+    async def preview(context) -> dict:
+        try:
+            return await translate_to_glosses(pool, payload.text, context=context)
+        except NoValidGlosses as exc:
+            return {
+                "prompt_id": context.prompt["id"], "prompt_version": context.prompt["version"],
+                "glosses": [], "missing_concepts": exc.missing_concepts, "no_valid_glosses": True,
+            }
+        except httpx.RequestError as exc:
+            raise HTTPException(status_code=502, detail="Não foi possível conectar ao agente para comparar os prompts.") from exc
+
+    baseline, revision = await asyncio.gather(preview(active), preview(candidate))
+    return {"active": baseline, "candidate": revision}
 
 
 @app.post("/api/v1/admin/prompts/{prompt_id}/activate")

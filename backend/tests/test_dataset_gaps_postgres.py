@@ -2,12 +2,15 @@
 import asyncio
 import csv
 import io
+import json
 import os
 import secrets
 import unittest
 from uuid import uuid4
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
+from httpx import Response
 
 from app.auth import COOKIE_NAME, token_hash
 from app.dataset_gaps import SCHEMA, record_live_coverage, record_missing_terms
@@ -145,6 +148,47 @@ class DatasetGapsPostgresTests(unittest.TestCase):
             finally:
                 await connection.close()
         asyncio.run(run())
+
+    def test_prompt_candidate_compares_on_same_catalog_and_keeps_original(self):
+        original = asyncio.run(sql("SELECT id, instructions FROM agent_prompts WHERE is_active"))[0]
+        asyncio.run(sql("INSERT INTO pose_words (word) VALUES ('IA'), ('EU'), ('INTELIGÊNCIA'), ('ARTIFICIAL')"))
+        path = "/api/v1/admin/prompts"
+        self.client.cookies.set(COOKIE_NAME, self.user)
+        headers = {"X-CSRF-Token": "qa", "Origin": "http://localhost:3000"}
+        self.assertEqual(self.client.post(f"{path}/semantic-candidate", headers=headers).status_code, 403)
+        self.client.cookies.set(COOKIE_NAME, self.admin)
+        created = self.client.post(f"{path}/semantic-candidate", headers=headers)
+        self.assertEqual(created.status_code, 201, created.text)
+        candidate = created.json()
+        self.assertFalse(candidate["is_active"])
+        self.assertTrue(candidate["instructions"].startswith(original["instructions"].rstrip()))
+        self.assertEqual(self.client.post(f"{path}/semantic-candidate", headers=headers).json()["id"], candidate["id"])
+
+        async def provider(_url, *, headers, json):
+            self.assertIn("ARTIFICIAL | EU | IA | INTELIGÊNCIA", json["instructions"])
+            revised = "EQUIVALÊNCIAS DE SENTIDO" in json["instructions"]
+            output = {
+                "glosses": ["EU", "INTELIGÊNCIA", "ARTIFICIAL"] if revised else ["EU"],
+                "missing_concepts": ["inteligência artificial"],
+                "reasoning_summary": "Fixture.",
+            }
+            return Response(200, json={"output": [{"content": [{"type": "output_text", "text": encode(output)}]}]})
+
+        encode = json.dumps
+        with patch("app.services.OPENAI_API_KEY", "fixture"), patch("app.services.httpx.AsyncClient.post", AsyncMock(side_effect=provider)):
+            comparison = self.client.post(
+                f"{path}/{candidate['id']}/compare", headers=headers,
+                json={"text": "Oi, eu sou a Eli. Eu traduzo português para libras. Sou uma inteligência artificial de tradução de português para libras."},
+            )
+        self.assertEqual(comparison.status_code, 200, comparison.text)
+        result = comparison.json()
+        self.assertEqual(result["active"]["glosses"], ["EU"])
+        self.assertEqual(result["candidate"]["glosses"], ["EU", "IA"])
+        self.assertEqual(result["candidate"]["missing_concepts"], [])
+        self.assertEqual(asyncio.run(sql("SELECT id, instructions FROM agent_prompts WHERE is_active"))[0], original)
+        for prompt_id in [candidate["id"], str(original["id"])]:
+            self.assertEqual(self.client.post(f"{path}/{prompt_id}/activate", headers=headers).status_code, 200)
+        self.assertEqual(asyncio.run(sql("SELECT id, instructions FROM agent_prompts WHERE is_active"))[0], original)
 
     def test_concurrent_duplicate_delivery_increments_only_once(self):
         async def run():
