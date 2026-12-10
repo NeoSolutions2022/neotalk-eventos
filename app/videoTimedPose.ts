@@ -98,7 +98,8 @@ export function createTimedPoseBuilder({
   durationMs,
   fps = VIDEO_POSE_FPS,
   maxBytes = VIDEO_POSE_MAX_BYTES,
-}: { durationMs: number; fps?: number; maxBytes?: number }) {
+  roundTailUp = false,
+}: { durationMs: number; fps?: number; maxBytes?: number; roundTailUp?: boolean }) {
   if (!Number.isFinite(durationMs) || durationMs <= 0 || durationMs > VIDEO_POSE_MAX_DURATION_MS) {
     throw new Error("A duração do vídeo excede o limite de exportação.");
   }
@@ -106,8 +107,8 @@ export function createTimedPoseBuilder({
     throw new Error("Configuração de exportação de pose inválida.");
   }
   const toFrame = (ms: number) => Math.round(ms * fps / 1000);
-  const frameCount = toFrame(durationMs);
-  let partials: Uint8Array[] = [];
+  const frameCount = roundTailUp ? Math.ceil(durationMs * fps / 1000) : toFrame(durationMs);
+  let partials: Uint8Array<ArrayBuffer>[] = [];
   let bytes = 0, cursor = 0, previousEndMs = 0;
   let lastFrame: Frame | undefined;
   let finished = false;
@@ -116,7 +117,7 @@ export function createTimedPoseBuilder({
     if (finished) throw new Error("A pose deste vídeo já foi finalizada.");
   };
   const writeFrames = (until: number, frameAt: (index: number) => Frame, signal?: AbortSignal) => {
-    const chunks: Uint8Array[] = [];
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
     let size = bytes;
     for (let index = cursor; index < until; index++) {
       if (index % 32 === 0) checkAbort(signal);
@@ -132,6 +133,17 @@ export function createTimedPoseBuilder({
     bytes = size;
     cursor = until;
   };
+  function finishParts(signal?: AbortSignal) {
+    assertActive(signal);
+    if (!lastFrame) throw new Error("Nenhum trecho produziu uma pose para exportação.");
+    const tail = lastFrame;
+    writeFrames(frameCount, () => tail, signal);
+    const result = partials;
+    partials = [];
+    lastFrame = undefined;
+    finished = true;
+    return result;
+  }
   return {
     append(cue: TimedPoseCue, signal?: AbortSignal) {
       assertActive(signal);
@@ -155,21 +167,18 @@ export function createTimedPoseBuilder({
       lastFrame = frames.at(-1);
     },
     finish(signal?: AbortSignal): TimedPose {
-      assertActive(signal);
-      if (!lastFrame) throw new Error("Nenhum trecho produziu uma pose para exportação.");
-      const tail = lastFrame;
-      writeFrames(frameCount, () => tail, signal);
+      const parts = finishParts(signal);
       const pose = new ArrayBuffer(bytes), view = new Uint8Array(pose);
       let offset = 0;
-      for (const part of partials) {
+      for (const part of parts) {
         checkAbort(signal);
         view.set(part, offset);
         offset += part.byteLength;
       }
-      partials = [];
-      lastFrame = undefined;
-      finished = true;
       return { pose, fps, frameCount };
+    },
+    finishBlob(signal?: AbortSignal) {
+      return { pose: new Blob(finishParts(signal), { type: "text/plain" }), fps, frameCount };
     },
   };
 }

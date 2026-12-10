@@ -191,6 +191,14 @@ export async function prepareVideoTranslation(
   if (!file.size || file.size > VIDEO_MAX_BYTES) throw new Error("Escolha um arquivo de vídeo de até 100 MB.");
   onProgress({ phase: "decoding", completed: 0, total: 0 });
   const mono = await decodeMono(file, signal);
+  return prepareVideoPcm(mono, signal, onProgress);
+}
+
+export async function prepareVideoPcm(
+  mono: Float32Array, signal: AbortSignal, onProgress: (progress: VideoPreparationProgress) => void,
+): Promise<VideoTranslationCue[]> {
+  signal.throwIfAborted();
+  if (!mono.length || mono.length > VIDEO_AUDIO_RATE * 720) throw new Error("Áudio inválido ou maior que 12 minutos.");
   const windows = audioWindows(mono).filter((window) => !window.silent);
   const cues: VideoTranslationCue[] = [];
   for (let i = 0; i < windows.length; i++) {

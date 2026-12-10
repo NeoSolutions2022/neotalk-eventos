@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useScreenWakeLock } from "./useScreenWakeLock";
 import { composeVideo, exportMimeType, ExportWidget, Position } from "./videoComposition";
-import { prepareVideoTranslation, VIDEO_MAX_BYTES, VIDEO_MAX_SECONDS } from "./videoPreparation";
+import { prepareVideoPcm, prepareVideoTranslation, VIDEO_MAX_BYTES, VIDEO_MAX_SECONDS } from "./videoPreparation";
 import { createTimedPoseBuilder } from "./videoTimedPose";
 import { verifyVideoPoseCoverage } from "./videoPoseCoverage";
 
@@ -52,6 +52,8 @@ function loadVideo(video: HTMLVideoElement, url: string, signal: AbortSignal) {
 export default function AutomaticVideoStudio() {
   const frame = useRef<HTMLIFrameElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const exactContainer = useRef<HTMLDivElement>(null);
+  const removeDiskOutput = useRef<(() => Promise<unknown>) | null>(null);
   const active = useRef<AbortController | null>(null);
   const outputUrl = useRef("");
   const captionsUrl = useRef("");
@@ -59,6 +61,7 @@ export default function AutomaticVideoStudio() {
   const [position, setPosition] = useState<Position>("top-left");
   const [supported, setSupported] = useState(true);
   const [widgetState, setWidgetState] = useState<"loading" | "ready" | "unavailable">("loading");
+  const [exactReady, setExactReady] = useState(false);
   const [widgetKey, setWidgetKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [rendering, setRendering] = useState(false);
@@ -77,6 +80,8 @@ export default function AutomaticVideoStudio() {
       if (event.origin !== widgetOrigin || event.source !== frame.current?.contentWindow ||
           event.data?.type !== "neotalk:ready") return;
       const supported = Array.isArray(event.data.capabilities) && event.data.capabilities.includes("video-export-v1");
+      setExactReady(supported && event.data.capabilities.includes("video-export-exact-v1") &&
+        Boolean(navigator.storage?.getDirectory) && typeof VideoEncoder !== "undefined");
       setWidgetState(supported ? "ready" : "unavailable");
     };
     window.addEventListener("message", receive);
@@ -87,13 +92,14 @@ export default function AutomaticVideoStudio() {
     active.current?.abort();
     if (outputUrl.current) URL.revokeObjectURL(outputUrl.current);
     if (captionsUrl.current) URL.revokeObjectURL(captionsUrl.current);
+    void removeDiskOutput.current?.();
   }, []);
 
   async function start(event: React.FormEvent) {
     event.preventDefault();
     if (active.current || widgetState !== "ready" || !file || !frame.current || !canvas.current || !exportMimeType()) return;
-    if (!file.size || file.size > VIDEO_MAX_BYTES || !/\.(mp4|mov|webm)$/i.test(file.name)) {
-      setError("Selecione um vídeo MP4, MOV ou WebM de até 100 MB.");
+    if (!file.size || file.size > (exactReady ? 1024 * 1024 * 1024 : VIDEO_MAX_BYTES) || !/\.(mp4|mov|webm)$/i.test(file.name)) {
+      setError(exactReady ? "Selecione um MP4 de até 1 GiB, ou um clipe curto MOV ou WebM." : "Selecione um vídeo MP4, MOV ou WebM de até 100 MB.");
       return;
     }
     const controller = new AbortController();
@@ -113,27 +119,36 @@ export default function AutomaticVideoStudio() {
     setOutput(null);
     if (outputUrl.current) { URL.revokeObjectURL(outputUrl.current); outputUrl.current = ""; }
     if (captionsUrl.current) { URL.revokeObjectURL(captionsUrl.current); captionsUrl.current = ""; }
+    if (removeDiskOutput.current) { void removeDiskOutput.current(); removeDiskOutput.current = null; }
     try {
       // Resume during the user's click; the long translation phase does not retain user activation.
       audio = new AudioContext();
       await Promise.all([audio.resume(), loadVideo(media, inputUrl, signal)]);
       const duration = media.duration;
-      if (!Number.isFinite(duration) || duration <= 0 || duration > VIDEO_MAX_SECONDS ||
-          !media.videoWidth || !media.videoHeight || media.videoWidth * media.videoHeight > 3840 * 2160) {
-        throw new Error(`Use um vídeo de até ${VIDEO_MAX_SECONDS} segundos, com resolução de até 4K.`);
+      const long = duration > VIDEO_MAX_SECONDS || file.size > VIDEO_MAX_BYTES;
+      if (long && (!exactReady || !/\.mp4$/i.test(file.name))) {
+        throw new Error("Vídeos maiores que 60 segundos ou 100 MB precisam do modo em blocos e de um MP4 com áudio AAC.");
       }
-      const cues = await prepareVideoTranslation(file, signal, ({ phase, completed, total }) => {
+      if (!Number.isFinite(duration) || duration <= 0 || duration > (long ? 720 : VIDEO_MAX_SECONDS) ||
+          !media.videoWidth || !media.videoHeight || media.videoWidth * media.videoHeight > 3840 * 2160) {
+        throw new Error("O vídeo ultrapassa o limite de duração ou resolução desta exportação.");
+      }
+      const onPreparation: Parameters<typeof prepareVideoTranslation>[2] = ({ phase, completed, total }) => {
         const isTranslation = phase === "translating";
         setStatus(phase === "decoding" ? "Extraindo o áudio neste computador…" :
           `${isTranslation ? "Traduzindo para glosas" : "Transcrevendo em português"} · ${completed}/${total}`);
         setProgress((previous) => Math.max(previous, phase === "decoding" ? 2 :
           4 + 40 * Math.min(total, completed + (isTranslation ? .5 : 0)) / Math.max(1, total)));
-      });
+      };
+      const cues = long
+        ? await prepareVideoPcm(await (await import("./videoAudioTrack")).extractVideoSpeech(file, duration, signal), signal, onPreparation)
+        : await prepareVideoTranslation(file, signal, onPreparation);
       signal.throwIfAborted();
       const issues: Output["issues"] = [];
       if (!cues.length) throw new Error("Não foi encontrada fala para traduzir neste vídeo.");
       const durationMs = Math.round(duration * 1000);
-      const builder = createTimedPoseBuilder({ durationMs, fps: 24, maxBytes: 16 * 1024 * 1024 });
+      const builder = createTimedPoseBuilder({ durationMs, fps: 24,
+        maxBytes: (long ? 128 : 16) * 1024 * 1024, roundTailUp: long });
       let loaded = 0;
       for (const cue of cues) {
         signal.throwIfAborted();
@@ -163,18 +178,31 @@ export default function AutomaticVideoStudio() {
         setProgress(44 + 23 * ++loaded / cues.length);
       }
       setStatus("Carregando a sinalização completa na Lia…");
-      const { pose, fps, frameCount } = builder.finish(signal);
-      const ready = await widget.request("load", { buffer: pose, fps, frameCount }, [pose], 120_000);
-      if (ready.frameCount !== frameCount || ready.fps !== fps || (ready.frame ?? Infinity) > 2) {
-        throw new Error("A Lia não confirmou o início da sequência completa. Nenhum arquivo foi exportado.");
-      }
       setRendering(true);
-      const blob = await composeVideo({ video: media, canvas: renderCanvas, audio, widget, position, signal, fps,
-        onProgress: (seconds) => {
-          setProgress(68 + 31 * seconds / duration);
-          setStatus(`Montando o vídeo neste computador · ${clock(seconds)} de ${clock(duration)}`);
-        },
-      });
+      const onRenderProgress = (seconds: number) => {
+        setProgress(Math.min(99, 68 + 31 * seconds / duration));
+        setStatus(`Montando o vídeo neste computador · ${clock(seconds)} de ${clock(duration)}`);
+      };
+      let blob: Blob;
+      if (long) {
+        const container = exactContainer.current;
+        if (!container) throw new Error("A área de exportação em blocos não está disponível.");
+        const { pose, fps, frameCount } = builder.finishBlob(signal);
+        const result = await (await import("./videoLongExport")).renderLongVideo({
+          source: file, pose, fps, count: frameCount, canvas: renderCanvas, container,
+          widgetUrl: new URL(widgetUrl), signal, position, onProgress: onRenderProgress,
+        });
+        removeDiskOutput.current = result.remove;
+        blob = result.file;
+      } else {
+        const { pose, fps, frameCount } = builder.finish(signal);
+        const ready = await widget.request("load", { buffer: pose, fps, frameCount }, [pose], 120_000);
+        if (ready.frameCount !== frameCount || ready.fps !== fps || (ready.frame ?? Infinity) > 2) {
+          throw new Error("A Lia não confirmou o início da sequência completa. Nenhum arquivo foi exportado.");
+        }
+        blob = await composeVideo({ video: media, canvas: renderCanvas, audio, widget, position, signal, fps,
+          onProgress: onRenderProgress });
+      }
       signal.throwIfAborted();
       const name = file.name.replace(/\.[^.]+$/, "") + "-com-libras." + (blob.type.startsWith("video/mp4") ? "mp4" : "webm");
       outputUrl.current = URL.createObjectURL(blob);
@@ -223,7 +251,7 @@ export default function AutomaticVideoStudio() {
       <button className="primary" type="submit" disabled={!file || busy || !supported || widgetState !== "ready"}>Traduzir vídeo</button>
       {busy && <button className="secondary" type="button" onClick={() => active.current?.abort()}>Cancelar</button>}
       {error && <p className="quality-error" role="alert">{error}</p>}
-      <p className="video-studio-note">Até 100 MB e {VIDEO_MAX_SECONDS} segundos. A plataforma recebe apenas o áudio em trechos para transcrição. A montagem com a Lia é feita neste computador, com o áudio original recodificado. Mantenha esta aba visível durante a exportação.</p>
+      <p className="video-studio-note">{exactReady ? "MP4 com áudio AAC de até 1 GiB e 12 minutos; clipes curtos MOV e WebM também são aceitos." : `Até 100 MB e ${VIDEO_MAX_SECONDS} segundos.`} A plataforma recebe apenas trechos de áudio para transcrição. Mantenha esta aba visível durante a montagem neste computador.</p>
       {!supported && <p role="status">Use um Chrome, Edge ou Brave atualizado no computador para exportar.</p>}
       {supported && widgetState === "unavailable" && !busy && <div>
         <p role="status">A exportação com a Lia não está disponível nesta sessão.</p>
@@ -238,6 +266,7 @@ export default function AutomaticVideoStudio() {
         title="Renderizador da Lia" />}
       {/* The canvas must be mounted when capture starts; do not display a stale frame. */}
       <canvas ref={canvas} hidden={!rendering} aria-label="Prévia da montagem" />
+      <div ref={exactContainer} aria-label="Captura em blocos" />
       {output && <>
         <video src={output.url} controls playsInline preload="metadata"><track kind="captions" src={output.captionsUrl}
           srcLang="pt-BR" label="Português · transcrição automática" /></video>
@@ -248,6 +277,7 @@ export default function AutomaticVideoStudio() {
         <p className="video-studio-note">Confira a sinalização antes de usar o vídeo como material de acessibilidade.</p>
         <button type="button" className="secondary" onClick={() => {
           URL.revokeObjectURL(output.url); URL.revokeObjectURL(output.captionsUrl);
+          void removeDiskOutput.current?.(); removeDiskOutput.current = null;
           outputUrl.current = ""; captionsUrl.current = ""; setOutput(null); setStatus(""); setProgress(0);
         }}>Traduzir outro vídeo</button>
       </>}
