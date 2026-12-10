@@ -39,6 +39,7 @@ from .schemas import (
     RegisterIn,
     QuickAccessIn,
 )
+from .video_export import router as video_export_router
 from .services import (
     check_video,
     integration_status,
@@ -66,12 +67,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(dataset_gaps_router)
+app.include_router(video_export_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_origins(),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "X-CSRF-Token"],
+    expose_headers=["Retry-After"],
 )
 from .analytics import AnalyticsCors, router as analytics_router
 app.add_middleware(AnalyticsCors)

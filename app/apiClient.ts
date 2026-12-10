@@ -14,17 +14,25 @@ export type SessionUser = {
 };
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, public retryAfterMs?: number) { super(message); }
 }
 
 let csrfToken = "";
 const API_REQUEST_TIMEOUT_MS = 60000;
 
+function retryAfterMs(value: string | null | undefined): number | undefined {
+  if (!value) return undefined;
+  if (/^\d+$/.test(value.trim())) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
 export function setSession(user: SessionUser | null) {
   csrfToken = user?.csrf_token || "";
 }
 
-export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+export async function apiRequest<T>(path: string, options: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
+  const { timeoutMs = API_REQUEST_TIMEOUT_MS, ...init } = options;
   const method = (options.method || "GET").toUpperCase();
   const headers = new Headers(options.headers);
   if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
@@ -33,9 +41,9 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   const abortFromCaller = () => controller.abort(options.signal?.reason);
   if (options.signal?.aborted) abortFromCaller();
   else options.signal?.addEventListener("abort", abortFromCaller, { once: true });
-  const timeout = setTimeout(() => controller.abort(new DOMException("A API excedeu o tempo de resposta.", "TimeoutError")), API_REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(new DOMException("A API excedeu o tempo de resposta.", "TimeoutError")), timeoutMs);
   try {
-    const response = await fetch(`${API_BASE}${path}`, { ...options, headers, credentials: "include", signal: controller.signal });
+    const response = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: "include", signal: controller.signal });
     if (!response.ok) {
       const payload = await response.json().catch((reason: unknown) => {
         controller.signal.throwIfAborted();
@@ -43,7 +51,7 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
         return {};
       });
       controller.signal.throwIfAborted();
-      throw new ApiError(response.status, typeof payload?.detail === 'string' ? payload.detail : `Falha da API (${response.status})`);
+      throw new ApiError(response.status, typeof payload?.detail === 'string' ? payload.detail : `Falha da API (${response.status})`, retryAfterMs(response.headers?.get("Retry-After")));
     }
     if (response.status === 204) return undefined as T;
     try {

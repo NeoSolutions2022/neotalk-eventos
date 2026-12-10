@@ -5,6 +5,7 @@ import { useScreenWakeLock } from "./useScreenWakeLock";
 import { ApiError, apiRequest } from "./apiClient";
 import { isNonBlockingAvatarError } from "./avatarMessages";
 import { avatarCaptureConstraints, avatarRecorderOptions, captureDetails, VideoFrameFormat, VideoQuality, videoFramePresets, videoQualityPresets } from "./avatarVideoQuality";
+import AutomaticVideoStudio from "./AutomaticVideoStudio";
 
 type AvatarId = "elia" | "lia" | "asuna";
 type Translation = { gloss_text: string; skipped?: boolean; reason?: string };
@@ -26,6 +27,18 @@ const widgetOrigin = new URL(widgetBase).origin;
 const avatarNames: Record<AvatarId, string> = { elia: "Elia", lia: "Lia", asuna: "Asuna" };
 
 export default function VideoStudio({ showToast }: { showToast: (message: string) => void }) {
+  const [mode, setMode] = useState<"automatic" | "phrase">("automatic");
+  return <>
+    <div className="page-heading"><div><p className="eyebrow">VÍDEO EM LIBRAS</p><h1>Tradução de vídeos</h1><p>Envie um vídeo para incluir a Lia ou crie um clipe curto a partir de texto.</p></div></div>
+    <div className="automatic-video-modes" aria-label="Modo de criação">
+      <button type="button" className="secondary" aria-pressed={mode === "automatic"} onClick={() => setMode("automatic")}>Traduzir um vídeo</button>
+      <button type="button" className="secondary" aria-pressed={mode === "phrase"} onClick={() => setMode("phrase")}>Criar clipe de uma frase</button>
+    </div>
+    {mode === "automatic" ? <AutomaticVideoStudio /> : <PhraseVideoStudio showToast={showToast} />}
+  </>;
+}
+
+function PhraseVideoStudio({ showToast }: { showToast: (message: string) => void }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
   const captureRef = useRef<Capture | null>(null);
   const loopTimerRef = useRef<number | null>(null);
@@ -227,7 +240,6 @@ export default function VideoStudio({ showToast }: { showToast: (message: string
   };
 
   return <>
-    <div className="page-heading"><div><p className="eyebrow">VÍDEO EM LIBRAS</p><h1>Crie um vídeo com o avatar</h1><p>Digite uma frase, confira a sinalização e baixe o vídeo no formato da sua publicação.</p></div></div>
     {error && <div className="quality-error" role="alert">{error}</div>}
     <div className="video-studio-grid">
       <form className="video-studio-card" onSubmit={(event) => void translate(event)}>
@@ -243,7 +255,7 @@ export default function VideoStudio({ showToast }: { showToast: (message: string
           setStatus("Prévia encerrada");
         }}>Encerrar prévia</button>}
         {gloss && <div className="gloss-result"><span>GLOSAS</span><strong>{gloss}</strong></div>}
-        <p className="video-studio-note">Nesta versão, o vídeo é criado a partir de texto. Envio de um arquivo de vídeo original ficará para uma próxima etapa.</p>
+        <p className="video-studio-note">Este modo gera um clipe só com o avatar, sem áudio.</p>
       </form>
       <section className={`video-studio-card video-export-player${stageOpen ? " quality-recording-stage" : ""}`} style={{ "--capture-ratio": videoFramePresets[format].ratio } as React.CSSProperties}>
         <div className="quality-player-title quality-avatar-title"><div><span>02 · AVATAR</span><b>Prévia do vídeo</b></div><div className="quality-avatar-controls"><select aria-label="Avatar do vídeo" value={avatar} onChange={(event) => setAvatar(event.target.value as AvatarId)} disabled={capturing}><option value="elia">Elia</option><option value="lia">Lia</option><option value="asuna">Asuna</option></select><small>{status}</small></div></div>

@@ -14,6 +14,36 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 
 type RouteContext = { params: Promise<{ path: string[] }> };
+const VIDEO_WAV_LIMIT = 44 + 10 * 16_000 * 2;
+const VIDEO_TEXT_LIMIT = 16 * 1024;
+
+async function limitedBody(request: Request, limit: number): Promise<Uint8Array<ArrayBuffer> | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return new Uint8Array();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const part = await reader.read();
+      if (part.done) break;
+      total += part.value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      parts.push(part.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
 
 async function proxy(request: Request, context: RouteContext): Promise<Response> {
   const { path } = await context.params;
@@ -35,10 +65,18 @@ async function proxy(request: Request, context: RouteContext): Promise<Response>
   headers.set("x-forwarded-host", incoming.host);
   headers.set("x-forwarded-proto", incoming.protocol.slice(0, -1));
 
+  const isVideoExport = path[0] === "video-export" && request.method === "POST";
+  const body = ["GET", "HEAD"].includes(request.method)
+    ? undefined
+    : isVideoExport
+      ? await limitedBody(request, path[1] === "transcribe" ? VIDEO_WAV_LIMIT : VIDEO_TEXT_LIMIT)
+      : await request.arrayBuffer();
+  if (body === null) return Response.json({ detail: "O trecho excede o tamanho permitido." }, { status: 413 });
   const upstream = await fetch(target, {
     method: request.method,
     headers,
-    body: ["GET", "HEAD"].includes(request.method) ? undefined : await request.arrayBuffer(),
+    body,
+    ...(isVideoExport ? { signal: request.signal } : {}),
     redirect: "manual",
   });
 

@@ -91,7 +91,7 @@ async def transcribe_audio(content: bytes, content_type: str) -> str:
         raise HTTPException(status_code=503, detail="Transcrição alternativa indisponível.")
     if not content:
         raise HTTPException(status_code=422, detail="O trecho de áudio está vazio.")
-    extension = "ogg" if "ogg" in content_type else "mp4" if "mp4" in content_type else "webm"
+    extension = "wav" if content_type == "audio/wav" else "ogg" if "ogg" in content_type else "mp4" if "mp4" in content_type else "webm"
     try:
         async with httpx.AsyncClient(timeout=45) as client:
             response = await client.post(
@@ -252,17 +252,26 @@ def _openai_error_message(response: httpx.Response) -> str:
 
 async def translate_to_glosses(
     pool: asyncpg.Pool, text: str, *, context: AgentContext | None = None,
-    tls_context: ssl.SSLContext | None = None,
+    tls_context: ssl.SSLContext | None = None, video_export: bool = False,
 ) -> dict:
     if not OPENAI_API_KEY:
         raise HTTPException(status_code=503, detail="OPENAI_API_KEY não configurada no backend.")
     context, context_cache_hit = await _get_agent_context(pool) if context is None else (context, False)
+    instructions = context.instructions
+    if video_export:
+        instructions += (
+            "\nModo vídeo: priorize manter os fatos da fala, especialmente nomes, cargos, valores, unidades, "
+            "negações e relações de causa e efeito. Use glosas conhecidas na sequência apropriada. "
+            "Quando uma palavra falada que carrega informação não tiver glosa equivalente, indique "
+            "'SOLETRAR: PALAVRA' na posição correta; não deixe a palavra importante só na lista de lacunas. "
+            "Use a grafia presente na fala e não invente fatos, nomes ou números."
+        )
     body = {
         "model": OPENAI_MODEL,
-        "instructions": context.instructions,
+        "instructions": instructions,
         "input": json.dumps({"texto_pt": text, "referencias_catalogo": context.lookup.hints(text)}, ensure_ascii=False),
         "store": False,
-        "prompt_cache_key": context.prompt_cache_key,
+        "prompt_cache_key": context.prompt_cache_key + (":video" if video_export else ""),
         "text": {
             "verbosity": "low",
             "format": {
