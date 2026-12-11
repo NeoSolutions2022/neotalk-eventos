@@ -13,6 +13,9 @@ async function run() {
   const compiled = ts.transpileModule(readFileSync("app/videoComposition.ts", "utf8"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
   }).outputText;
+  const placement = ts.transpileModule(readFileSync("app/videoAvatarPlacement.ts", "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+  }).outputText;
   let platformOrigin;
   const widget = createServer((request, response) => {
     response.setHeader("Content-Type", "text/html");
@@ -40,6 +43,7 @@ async function run() {
   const platform = createServer((request, response) => {
     if (request.url === "/input.mp4") { response.setHeader("Content-Type", "video/mp4"); response.end(input); return; }
     if (request.url === "/composition.js") { response.setHeader("Content-Type", "application/javascript"); response.end(compiled); return; }
+    if (request.url === "/videoAvatarPlacement") { response.setHeader("Content-Type", "application/javascript"); response.end(placement); return; }
     response.setHeader("Content-Type", "text/html");
     response.end(`<!doctype html><iframe src="${widgetOrigin}"></iframe><video src="/input.mp4" preload="auto"></video>
       <canvas></canvas><button>Exportar</button><script type=module>
@@ -52,7 +56,7 @@ async function run() {
           const widget=new ExportWidget(document.querySelector("iframe"),${JSON.stringify(widgetOrigin)},controller.signal);
           try {
             const blob=await composeVideo({video,canvas:document.querySelector("canvas"),audio,widget,signal:controller.signal,
-              position:"top-left",fps:24,onProgress:()=>{}});
+              placement:{x:.018,y:.027,size:.34},fps:24,onProgress:()=>{}});
             const a=document.createElement("a");a.href=URL.createObjectURL(blob);
             a.download=blob.type.startsWith("video/mp4")?"output.mp4":"output.webm";
             a.textContent="Baixar";document.body.append(a);

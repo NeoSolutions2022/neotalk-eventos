@@ -346,6 +346,17 @@ input:disabled, select:disabled { background: #f3f5f7; color: #7b8797; cursor: n
 .automatic-video-result > video, .automatic-video-result > canvas:not([hidden]) { width: 100%; display: block; border-radius: 9px; }
 .automatic-video-result > a { display: inline-block; margin: 12px 0; }
 .automatic-video-widget { width: 100%; height: 258px; border: 0; border-radius: 9px; background: #10233f; }
+.automatic-video-preview { width: 100%; max-width: 100%; position: relative; overflow: hidden; border-radius: 9px; background: #10233f; }
+.automatic-video-source { display: block; position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.automatic-video-avatar { position: absolute; inset: 0 auto auto 0; width: 100%; height: 100%; }
+.automatic-video-avatar .automatic-video-widget { width: 100%; height: 100%; display: block; border-radius: 0; pointer-events: none; }
+.automatic-video-avatar.is-placed { outline: 2px solid #56d9fc; outline-offset: -2px; }
+.automatic-video-move, .automatic-video-resize { touch-action: none; position: absolute; border: 0; padding: 0; }
+.automatic-video-move { inset: 0; background: transparent; cursor: grab; }
+.automatic-video-move:active { cursor: grabbing; }
+.automatic-video-move:focus-visible { outline: 3px solid #f9dc6b; outline-offset: -3px; }
+.automatic-video-resize { right: 0; bottom: 0; width: 30px; height: 30px; display: grid; place-items: center; background: #10233f; color: white; cursor: nwse-resize; border-radius: 6px 0 0 0; }
+.automatic-video-reset { margin-top: 10px; }
 .video-export-player .quality-media { margin-top: 12px; }
 .video-export-player.quality-recording-stage { background: #10233f; border: 0; border-radius: 0; }
 .video-export-player.quality-recording-stage .quality-media { margin: auto; }

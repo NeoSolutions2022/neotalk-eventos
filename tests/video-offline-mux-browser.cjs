@@ -12,6 +12,11 @@ const mediaEntry = "/mediabunny.js";
 const mux = ts.transpileModule(readFileSync("app/videoOfflineMux.ts", "utf8"), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
 }).outputText.replaceAll('"mediabunny"', JSON.stringify(mediaEntry));
+const modules = new Map(["videoAvatarPlacement", "videoBrowserAudio"].map((name) => ["/" + name,
+  ts.transpileModule(readFileSync(`app/${name}.ts`, "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+  }).outputText,
+]));
 const server = createServer((request, response) => {
   if (request.url === mediaEntry) {
     response.setHeader("Content-Type", "text/javascript");
@@ -20,6 +25,10 @@ const server = createServer((request, response) => {
   }
   if (request.url === "/mux.js") {
     response.writeHead(200, { "Content-Type": "text/javascript" }).end(mux);
+    return;
+  }
+  if (modules.has(request.url)) {
+    response.writeHead(200, { "Content-Type": "text/javascript" }).end(modules.get(request.url));
     return;
   }
   response.writeHead(200, { "Content-Type": "text/html" }).end(`<!doctype html>

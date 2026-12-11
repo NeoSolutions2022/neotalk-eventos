@@ -1,11 +1,12 @@
+import { avatarPlacementBox, type AvatarPlacement } from "./videoAvatarPlacement";
+
 type ExportReply = {
   requestId: string; type: string; error?: string; buffer?: ArrayBuffer; bitmap?: ImageBitmap;
   fps?: number; frameCount?: number; frame?: number; words?: string[]; finished?: boolean;
 };
-type Position = "top-left" | "bottom-left" | "bottom-right" | "top-right";
 type CompositionOptions = {
   video: HTMLVideoElement; canvas: HTMLCanvasElement; audio: AudioContext; widget: ExportWidget;
-  signal: AbortSignal; position: Position; fps: number; onProgress: (seconds: number) => void;
+  signal: AbortSignal; placement: AvatarPlacement; fps: number; onProgress: (seconds: number) => void;
 };
 type Pull = { bitmap: ImageBitmap; frame: number; finished: boolean };
 
@@ -53,7 +54,7 @@ function outputSize(width: number, height: number) {
   return [Math.max(2, Math.floor(width * scale / 2) * 2), Math.max(2, Math.floor(height * scale / 2) * 2)] as const;
 }
 
-export async function composeVideo({ video, canvas, audio, widget, signal, position, fps, onProgress }: CompositionOptions) {
+export async function composeVideo({ video, canvas, audio, widget, signal, placement, fps, onProgress }: CompositionOptions) {
   const mime = exportMimeType();
   if (!mime) throw new Error("Este navegador não consegue exportar o vídeo. Use Chrome, Edge ou Brave atualizado no computador.");
   if (audio.state !== "running") throw new Error("O navegador bloqueou o áudio. Clique em Traduzir vídeo para tentar novamente.");
@@ -72,10 +73,7 @@ export async function composeVideo({ video, canvas, audio, widget, signal, posit
     return { bitmap: result.bitmap, frame: result.frame!, finished: Boolean(result.finished) };
   };
 
-  const size = Math.max(48, Math.round(Math.min(width, height) * .34));
-  const margin = Math.round(Math.min(width, height) * .027);
-  const x = position.endsWith("left") ? margin : width - size - margin;
-  const y = position.startsWith("top") ? margin : height - size - margin;
+  const { x, y, size } = avatarPlacementBox(placement, width, height);
   const paint = (bitmap: ImageBitmap) => {
     ctx.drawImage(video, 0, 0, width, height);
     ctx.fillStyle = "#10233f";
@@ -221,4 +219,3 @@ export async function composeVideo({ video, canvas, audio, widget, signal, posit
   }
 }
 
-export type { Position };

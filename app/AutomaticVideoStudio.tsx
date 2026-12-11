@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useScreenWakeLock } from "./useScreenWakeLock";
-import { composeVideo, exportMimeType, ExportWidget, Position } from "./videoComposition";
+import { composeVideo, exportMimeType, ExportWidget } from "./videoComposition";
+import { avatarPlacementBox, DEFAULT_AVATAR_PLACEMENT, type AvatarPlacement } from "./videoAvatarPlacement";
 import { prepareVideoPcm, prepareVideoTranslation, VIDEO_MAX_BYTES, VIDEO_MAX_SECONDS } from "./videoPreparation";
 import { createTimedPoseBuilder } from "./videoTimedPose";
 import { planVideoPoseBatches, PREVALIDATED_POSE_PREFIX, verifyVideoPoseCoverage } from "./videoPoseCoverage";
@@ -38,7 +39,7 @@ function loadVideo(video: HTMLVideoElement, url: string, signal: AbortSignal) {
       else resolve();
     };
     const loaded = () => finish();
-    const failed = () => finish(new Error("Não foi possível abrir esse vídeo. Tente um MP4 com vídeo H.264 e áudio AAC."));
+    const failed = () => finish(new Error("Este navegador não conseguiu abrir o vídeo. Confira se ele toca neste dispositivo ou tente outro navegador."));
     const abort = () => finish(signal.reason);
     const timer = window.setTimeout(failed, 15_000);
     video.addEventListener("loadeddata", loaded, { once: true });
@@ -58,7 +59,11 @@ export default function AutomaticVideoStudio() {
   const outputUrl = useRef("");
   const captionsUrl = useRef("");
   const [file, setFile] = useState<File | null>(null);
-  const [position, setPosition] = useState<Position>("top-left");
+  const [placement, setPlacement] = useState<AvatarPlacement>(DEFAULT_AVATAR_PLACEMENT);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
+  const layoutPreview = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ id: number; clientX: number; clientY: number; x: number; y: number; size: number; resize: boolean } | null>(null);
   const [supported, setSupported] = useState(true);
   const [widgetState, setWidgetState] = useState<"loading" | "ready" | "unavailable">("loading");
   const [exactReady, setExactReady] = useState(false);
@@ -70,6 +75,60 @@ export default function AutomaticVideoStudio() {
   const [error, setError] = useState("");
   const [output, setOutput] = useState<Output | null>(null);
   useScreenWakeLock(busy);
+
+  useEffect(() => () => { if (previewUrl) URL.revokeObjectURL(previewUrl); }, [previewUrl]);
+
+  function selectFile(next: File | null) {
+    if (output) {
+      URL.revokeObjectURL(output.url);
+      URL.revokeObjectURL(output.captionsUrl);
+      void removeDiskOutput.current?.();
+      removeDiskOutput.current = null;
+      outputUrl.current = "";
+      captionsUrl.current = "";
+      setOutput(null);
+      setWidgetState("loading");
+      setWidgetKey((value) => value + 1);
+    }
+    setDimensions(null);
+    setPreviewUrl(next ? URL.createObjectURL(next) : "");
+    setFile(next);
+    setStatus("");
+    setError("");
+  }
+
+  const setBox = (x: number, y: number, size: number, w: number, h: number) => {
+    const box = avatarPlacementBox({ x: x / w, y: y / h, size: size / Math.min(w, h) }, w, h);
+    setPlacement({ x: box.x / w, y: box.y / h, size: box.size / Math.min(w, h) });
+  };
+
+  function pointerStart(event: ReactPointerEvent<HTMLElement>, resize: boolean) {
+    if (event.button !== 0 || busy || !dimensions || drag.current) return;
+    const rect = layoutPreview.current?.getBoundingClientRect();
+    if (!rect?.width || !rect.height) return;
+    const box = avatarPlacementBox(placement, rect.width, rect.height);
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = { ...box, id: event.pointerId, clientX: event.clientX, clientY: event.clientY, resize };
+  }
+
+  function pointerMove(event: ReactPointerEvent<HTMLElement>) {
+    const start = drag.current;
+    const rect = layoutPreview.current?.getBoundingClientRect();
+    if (start?.id !== event.pointerId || !rect?.width || !rect.height) return;
+    event.stopPropagation();
+    const dx = event.clientX - start.clientX, dy = event.clientY - start.clientY;
+    if (start.resize) {
+      const next = start.size + (Math.abs(dx) >= Math.abs(dy) ? dx : dy);
+      setBox(start.x, start.y, Math.min(next, rect.width - start.x, rect.height - start.y), rect.width, rect.height);
+    } else setBox(start.x + dx, start.y + dy, start.size, rect.width, rect.height);
+  }
+
+  const endDrag = (event: ReactPointerEvent<HTMLElement>) => {
+    if (drag.current?.id === event.pointerId) drag.current = null;
+  };
+
+  const previewBox = dimensions && avatarPlacementBox(placement, dimensions.width, dimensions.height);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setSupported(Boolean(exportMimeType())), 0);
@@ -98,8 +157,8 @@ export default function AutomaticVideoStudio() {
   async function start(event: React.FormEvent) {
     event.preventDefault();
     if (active.current || widgetState !== "ready" || !file || !frame.current || !canvas.current || !exportMimeType()) return;
-    if (!file.size || file.size > (exactReady ? 1024 * 1024 * 1024 : VIDEO_MAX_BYTES) || !/\.(mp4|mov|webm)$/i.test(file.name)) {
-      setError(exactReady ? "Selecione um MP4 de até 1 GiB, ou um clipe curto MOV ou WebM." : "Selecione um vídeo MP4, MOV ou WebM de até 100 MB.");
+    if (!file.size || file.size > (exactReady ? 1024 * 1024 * 1024 : VIDEO_MAX_BYTES)) {
+      setError(exactReady ? "Selecione um vídeo não vazio de até 1 GiB." : "Selecione um vídeo não vazio de até 100 MiB neste navegador.");
       return;
     }
     const controller = new AbortController();
@@ -126,8 +185,8 @@ export default function AutomaticVideoStudio() {
       await Promise.all([audio.resume(), loadVideo(media, inputUrl, signal)]);
       const duration = media.duration;
       const long = duration > VIDEO_MAX_SECONDS || file.size > VIDEO_MAX_BYTES;
-      if (long && (!exactReady || !/\.mp4$/i.test(file.name))) {
-        throw new Error("Vídeos maiores que 60 segundos ou 100 MB precisam do modo em blocos e de um MP4 com áudio AAC.");
+      if (long && !exactReady) {
+        throw new Error("Este navegador só consegue exportar vídeos de até 60 segundos e 100 MiB. Tente Chrome, Edge ou Brave atualizado para este arquivo.");
       }
       if (!Number.isFinite(duration) || duration <= 0 || duration > (long ? 720 : VIDEO_MAX_SECONDS) ||
           !media.videoWidth || !media.videoHeight || media.videoWidth * media.videoHeight > 3840 * 2160) {
@@ -146,7 +205,7 @@ export default function AutomaticVideoStudio() {
       signal.throwIfAborted();
       const issues: Output["issues"] = [];
       if (!cues.length) throw new Error("Não foi encontrada fala para traduzir neste vídeo.");
-      const durationMs = Math.round(duration * 1000);
+      const durationMs = long ? duration * 1000 : Math.round(duration * 1000);
       const builder = createTimedPoseBuilder({ durationMs, fps: 24,
         maxBytes: (long ? 128 : 16) * 1024 * 1024, roundTailUp: long });
       let loaded = 0;
@@ -205,7 +264,7 @@ export default function AutomaticVideoStudio() {
         const { pose, fps, frameCount } = builder.finishBlob(signal);
         const result = await (await import("./videoLongExport")).renderLongVideo({
           source: file, pose, fps, count: frameCount, canvas: renderCanvas, container,
-          widgetUrl: new URL(widgetUrl), signal, position, onProgress: onRenderProgress,
+          widgetUrl: new URL(widgetUrl), signal, placement, onProgress: onRenderProgress,
         });
         removeDiskOutput.current = result.remove;
         blob = result.file;
@@ -215,11 +274,11 @@ export default function AutomaticVideoStudio() {
         if (ready.frameCount !== frameCount || ready.fps !== fps || (ready.frame ?? Infinity) > 2) {
           throw new Error("A Lia não confirmou o início da sequência completa. Nenhum arquivo foi exportado.");
         }
-        blob = await composeVideo({ video: media, canvas: renderCanvas, audio, widget, position, signal, fps,
+        blob = await composeVideo({ video: media, canvas: renderCanvas, audio, widget, placement, signal, fps,
           onProgress: onRenderProgress });
       }
       signal.throwIfAborted();
-      const name = file.name.replace(/\.[^.]+$/, "") + "-com-libras." + (blob.type.startsWith("video/mp4") ? "mp4" : "webm");
+      const name = file.name.replace(/\.[^.]+$/, "") + "-com-libras." + (long || blob.type.startsWith("video/mp4") ? "mp4" : "webm");
       outputUrl.current = URL.createObjectURL(blob);
       const captions = cues.map(({ start, end, text }) =>
         `${vttTime(start)} --> ${vttTime(Math.min(end, duration))}\n${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\s+/g, " ")}\n\n`).join("");
@@ -254,19 +313,19 @@ export default function AutomaticVideoStudio() {
       <span className="eyebrow">VÍDEO COM LIBRAS · EXPERIMENTAL</span>
       <h2>Adicionar a Lia ao seu vídeo</h2>
       <label>Vídeo original
-        <input type="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm" disabled={busy}
-          onChange={(event) => { setFile(event.target.files?.[0] ?? null); setError(""); }} />
+        <input type="file" accept="video/*,.mp4,.mov,.webm,.mkv,.m4v,.avi,.ts" disabled={busy}
+          onChange={(event) => selectFile(event.target.files?.[0] ?? null)} />
       </label>
-      <label className="automatic-video-position">Posição da Lia
-        <select disabled={busy} value={position} onChange={(event) => setPosition(event.target.value as Position)}>
-          <option value="top-left">Superior esquerdo</option><option value="top-right">Superior direito</option>
-          <option value="bottom-left">Inferior esquerdo</option><option value="bottom-right">Inferior direito</option>
-        </select>
-      </label>
+      {dimensions && !busy && !output && <>
+        <p className="video-studio-note">Arraste a Lia na prévia. Para redimensionar, puxe o canto inferior direito da caixa.</p>
+        <label>Tamanho da Lia<input type="range" min="12" max="100" value={Math.round(placement.size * 100)}
+          onChange={(event) => setPlacement({ ...placement, size: Number(event.target.value) / 100 })} /></label>
+        <button className="secondary automatic-video-reset" type="button" onClick={() => setPlacement(DEFAULT_AVATAR_PLACEMENT)}>Restaurar posição e tamanho</button>
+      </>}
       <button className="primary" type="submit" disabled={!file || busy || !supported || widgetState !== "ready"}>Traduzir vídeo</button>
       {busy && <button className="secondary" type="button" onClick={() => active.current?.abort()}>Cancelar</button>}
       {error && <p className="quality-error" role="alert">{error}</p>}
-      <p className="video-studio-note">{exactReady ? "MP4 com áudio AAC de até 1 GiB e 12 minutos; clipes curtos MOV e WebM também são aceitos." : `Até 100 MB e ${VIDEO_MAX_SECONDS} segundos.`} A plataforma recebe apenas trechos de áudio para transcrição. Mantenha esta aba visível durante a montagem neste computador.</p>
+      <p className="video-studio-note">{exactReady ? "Vídeos de até 1 GiB e 12 minutos, nos formatos que este navegador consegue ler." : `Até 100 MiB e ${VIDEO_MAX_SECONDS} segundos neste navegador.`} A plataforma recebe apenas trechos de áudio para transcrição. Mantenha esta aba visível durante a montagem neste computador.</p>
       {!supported && <p role="status">Use um Chrome, Edge ou Brave atualizado no computador para exportar.</p>}
       {supported && widgetState === "unavailable" && !busy && <div>
         <p role="status">A exportação com a Lia não está disponível nesta sessão.</p>
@@ -274,11 +333,39 @@ export default function AutomaticVideoStudio() {
       </div>}
     </form>
     <section className="video-studio-card automatic-video-result">
-      <div className="quality-player-title"><div><span>RESULTADO</span><b>Vídeo com a Lia</b></div></div>
-      <p role="status">{status || (widgetState === "loading" ? "Carregando a Lia…" : "Selecione um vídeo para começar.")}</p>
+      <div className="quality-player-title"><div><span>{output ? "RESULTADO" : "PRÉVIA"}</span><b>Vídeo com a Lia</b></div></div>
+      <p role="status">{status || (widgetState === "loading" ? "Carregando a Lia…" : file ? "Ajuste o enquadramento antes de traduzir." : "Selecione um vídeo para começar.")}</p>
       {busy && <progress max={100} value={progress} aria-label="Progresso do vídeo" />}
-      {supported && !output && <iframe className="automatic-video-widget" key={widgetKey} ref={frame} src={widgetUrl}
-        title="Renderizador da Lia" />}
+      {supported && !output && <div className="automatic-video-preview" ref={layoutPreview}
+        style={dimensions ? { aspectRatio: `${dimensions.width} / ${dimensions.height}`, maxWidth: `min(100%, ${440 * dimensions.width / dimensions.height}px)`, marginInline: "auto" } : { aspectRatio: "16 / 9" }}>
+        {previewUrl && <video className="automatic-video-source" key={previewUrl} src={previewUrl} preload="auto" playsInline muted
+          onLoadedMetadata={({ currentTarget: video }) => {
+            if (video.videoWidth && video.videoHeight) setDimensions({ width: video.videoWidth, height: video.videoHeight });
+          }} />}
+        <div className={`automatic-video-avatar${previewBox ? " is-placed" : ""}`}
+          style={previewBox && dimensions ? {
+            left: `${100 * previewBox.x / dimensions.width}%`, top: `${100 * previewBox.y / dimensions.height}%`,
+            width: `${100 * previewBox.size / dimensions.width}%`, height: `${100 * previewBox.size / dimensions.height}%`,
+          } : undefined}
+          onPointerDown={(event) => pointerStart(event, false)} onPointerMove={pointerMove}
+          onPointerUp={endDrag} onPointerCancel={endDrag} onLostPointerCapture={endDrag}>
+          <iframe className="automatic-video-widget" key={widgetKey} ref={frame} src={widgetUrl} title="Renderizador da Lia" />
+          {previewBox && !busy && <>
+            <button type="button" className="automatic-video-move" aria-label="Mover a Lia com as setas"
+              onKeyDown={(event) => {
+                const keys: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+                const delta = keys[event.key];
+                if (!delta || !dimensions) return;
+                event.preventDefault();
+                const { width, height } = dimensions;
+                setBox(previewBox.x + delta[0] * width * .01, previewBox.y + delta[1] * height * .01, previewBox.size, width, height);
+              }} />
+            <button className="automatic-video-resize" aria-label="Alça de redimensionamento da Lia" type="button" tabIndex={-1}
+              onPointerDown={(event) => pointerStart(event, true)} onPointerMove={pointerMove}
+              onPointerUp={endDrag} onPointerCancel={endDrag} onLostPointerCapture={endDrag}>↘</button>
+          </>}
+        </div>
+      </div>}
       {/* The canvas must be mounted when capture starts; do not display a stale frame. */}
       <canvas ref={canvas} hidden={!rendering} aria-label="Prévia da montagem" />
       <div ref={exactContainer} aria-label="Captura em blocos" />

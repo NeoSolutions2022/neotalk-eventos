@@ -1,17 +1,18 @@
 import { createExactWidgetTimeline } from "./videoExactWidget";
 import { muxOfflineVideo } from "./videoOfflineMux";
 import { splitVideoPoseBlocks } from "./videoPoseBlocks";
+import type { AvatarPlacement } from "./videoAvatarPlacement";
 
 export const LONG_VIDEO_MAX_BYTES = 1024 * 1024 * 1024;
 export const LONG_VIDEO_MAX_SECONDS = 720;
 
 export async function renderLongVideo({
   source, pose, fps, count, canvas, container, widgetUrl, onProgress,
-  signal, position,
+  signal, placement,
 }: {
   source: File; pose: Blob; fps: number; count: number; canvas: HTMLCanvasElement;
   container: HTMLElement; widgetUrl: URL; signal: AbortSignal;
-  onProgress: (seconds: number) => void; position: "top-left" | "bottom-left" | "top-right" | "bottom-right";
+  onProgress: (seconds: number) => void; placement: AvatarPlacement;
 }) {
   if (!navigator.storage?.getDirectory) throw new Error("Use um navegador com armazenamento local de arquivos.");
   const root = await navigator.storage.getDirectory();
@@ -24,7 +25,7 @@ export async function renderLongVideo({
     const writable = await output.createWritable();
     try {
       await muxOfflineVideo({
-        input: source, writable, canvas, signal, fps, frameCount: count, position,
+        input: source, writable, canvas, signal, fps, frameCount: count, placement,
         maxWidth: 1280, renderAvatarFrame: (index) => avatar.frame(index), onProgress: (frames) => onProgress(frames / fps),
       });
     } catch (error) {

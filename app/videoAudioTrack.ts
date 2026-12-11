@@ -1,16 +1,27 @@
-import { AudioSampleSink, BlobSource, Input, MP4 } from "mediabunny";
+import { ALL_FORMATS, AudioSampleSink, BlobSource, Input } from "mediabunny";
 import { VIDEO_AUDIO_RATE } from "./videoPreparation";
+import { decodeBrowserAudio } from "./videoBrowserAudio";
 
 /** Decode only the audio track in bounded packets for transcription. Never touches the mux audio. */
 export async function extractVideoSpeech(input: Blob, duration: number, signal: AbortSignal) {
   if (!Number.isFinite(duration) || duration <= 0 || duration > 720) throw new Error("O vídeo precisa ter até 12 minutos.");
   const length = Math.ceil(duration * VIDEO_AUDIO_RATE);
   const mono = new Float32Array(length);
-  const media = new Input({ source: new BlobSource(input), formats: [MP4] });
+  const media = new Input({ source: new BlobSource(input), formats: ALL_FORMATS });
   try {
     const audio = await media.getPrimaryAudioTrack();
-    if (!audio || await audio.getCodec() !== "aac" || !await audio.canDecode()) {
-      throw new Error("O processamento longo precisa de um MP4 com áudio AAC.");
+    if (!audio) throw new Error("O vídeo não tem uma faixa de áudio para transcrever.");
+    if (!await audio.canDecode()) {
+      const decoded = await decodeBrowserAudio(input, VIDEO_AUDIO_RATE, signal);
+      const offset = Math.round(await audio.getFirstTimestamp() * VIDEO_AUDIO_RATE);
+      const from = Math.max(0, -offset), at = Math.max(0, offset);
+      const count = Math.min(decoded.length - from, mono.length - at);
+      if (count <= 0) throw new Error("Não foi possível alinhar o áudio à imagem do vídeo.");
+      for (let c = 0; c < decoded.numberOfChannels; c++) {
+        const channel = decoded.getChannelData(c);
+        for (let i = 0; i < count; i++) mono[at + i] += channel[from + i] / decoded.numberOfChannels;
+      }
+      return mono;
     }
     let covered = 0;
     for await (const sample of new AudioSampleSink(audio).samples()) {
@@ -39,7 +50,7 @@ export async function extractVideoSpeech(input: Blob, duration: number, signal: 
         covered = Math.max(covered, end);
       } finally { sample.close(); }
     }
-    if (!covered) throw new Error("A faixa AAC não contém áudio decodificável.");
+    if (!covered) throw new Error("A faixa não contém áudio decodificável.");
     return mono;
   } finally { media.dispose(); }
 }

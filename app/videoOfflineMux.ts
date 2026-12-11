@@ -1,8 +1,11 @@
 import {
-  BlobSource, CanvasSource, EncodedAudioPacketSource, EncodedPacketSink, Input,
-  MP4, Mp4OutputFormat, Output, StreamTarget, VideoSampleSink, canEncodeVideo,
+  ALL_FORMATS, AudioBufferSource, AudioSampleSink, AudioSampleSource, BlobSource, CanvasSource,
+  EncodedAudioPacketSource, EncodedPacketSink, Input, Mp4OutputFormat, Output, StreamTarget,
+  VideoSampleSink, canEncodeAudio, canEncodeVideo,
   type StreamTargetChunk,
 } from "mediabunny";
+import { avatarPlacementBox, DEFAULT_AVATAR_PLACEMENT, type AvatarPlacement } from "./videoAvatarPlacement";
+import { decodeBrowserAudio } from "./videoBrowserAudio";
 
 type Options = {
   input: Blob;
@@ -14,29 +17,30 @@ type Options = {
   renderAvatarFrame: (index: number) => Promise<ImageBitmap>;
   signal: AbortSignal;
   maxWidth?: number;
-  position?: "top-left" | "bottom-left" | "top-right" | "bottom-right";
+  placement?: AvatarPlacement;
   onProgress?: (frames: number) => void;
 };
 
-/** One timeline and one original encoded audio stream, independent of Unity block lifetimes. */
+/** One timeline, independent of Unity block lifetimes. Copy AAC; convert other audio when necessary. */
 export async function muxOfflineVideo(options: Options) {
   const { input, writable, canvas, fps, frameCount, renderAvatarFrame, signal, maxWidth = 1920, onProgress,
-    position = "top-left" } = options;
+    placement = DEFAULT_AVATAR_PLACEMENT } = options;
   if (![15, 20, 24, 25, 30].includes(fps) || !Number.isSafeInteger(frameCount) || frameCount < 2 || frameCount > 21600) {
     throw new Error("Linha do tempo inválida para exportar.");
   }
-  const media = new Input({ source: new BlobSource(input), formats: [MP4] });
+  const media = new Input({ source: new BlobSource(input), formats: ALL_FORMATS });
   let out: Output | undefined;
   try {
     const [sourceVideo, sourceAudio] = await Promise.all([media.getPrimaryVideoTrack(), media.getPrimaryAudioTrack()]);
-    if (!sourceVideo || !sourceAudio || await sourceAudio.getCodec() !== "aac" || !(await sourceVideo.canDecode())) {
-      throw new Error("O processamento em blocos precisa de MP4 com vídeo decodificável e áudio AAC.");
+    if (!sourceVideo || !sourceAudio || !(await sourceVideo.canDecode())) {
+      throw new Error("O navegador não consegue ler a imagem ou localizar a faixa de áudio deste arquivo.");
     }
+    const directAudio = await sourceAudio.getCodec() === "aac";
     const [duration, videoStart, audioConfig, sourceWidth, sourceHeight] = await Promise.all([
-      media.computeDuration(), sourceVideo.getFirstTimestamp(), sourceAudio.getDecoderConfig(),
+      media.computeDuration(), sourceVideo.getFirstTimestamp(), directAudio ? sourceAudio.getDecoderConfig() : null,
       sourceVideo.getDisplayWidth(), sourceVideo.getDisplayHeight(),
     ]);
-    if (!audioConfig || !Number.isFinite(duration) || duration <= 0 || duration > 720
+    if ((directAudio && !audioConfig) || !Number.isFinite(duration) || duration <= 0 || duration > 720
       || Math.abs(videoStart) > 1 / fps
       || Math.abs(frameCount / fps - duration) > 1 / fps + .001) {
       throw new Error("A duração ou o início das faixas não corresponde à pose do vídeo.");
@@ -51,8 +55,20 @@ export async function muxOfflineVideo(options: Options) {
     const context = canvas.getContext("2d", { alpha: false }) as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
     if (!context) throw new Error("Não foi possível montar a imagem.");
     const video = new CanvasSource(canvas, { codec: "avc", bitrate, hardwareAcceleration: "prefer-hardware" });
-    const audio = new EncodedAudioPacketSource("aac");
-    out = new Output({ format: new Mp4OutputFormat({ fastStart: false }),
+    const webAudio = !directAudio && !await sourceAudio.canDecode();
+    const [numberOfChannels, sampleRate] = await Promise.all([sourceAudio.getNumberOfChannels(), sourceAudio.getSampleRate()]);
+    const bitrateAudio = 128_000;
+    const format = new Mp4OutputFormat({ fastStart: false });
+    const audioConfigForEncode = { numberOfChannels, sampleRate: webAudio ? 48_000 : sampleRate, bitrate: bitrateAudio };
+    const audioCodec = directAudio || await canEncodeAudio("aac", audioConfigForEncode) ? "aac"
+      : format.getSupportedAudioCodecs().includes("opus") && await canEncodeAudio("opus", audioConfigForEncode) ? "opus" : null;
+    if (!audioCodec) throw new Error("Este navegador não conseguiu preparar o áudio para exportar. Tente Chrome, Edge ou Brave atualizado.");
+    const packets = directAudio ? new EncodedAudioPacketSource("aac") : undefined;
+    const native = webAudio ? new AudioBufferSource({ codec: audioCodec, bitrate: bitrateAudio },
+      { startTimestamp: Math.max(0, await sourceAudio.getFirstTimestamp()) }) : undefined;
+    const samples = !directAudio && !webAudio ? new AudioSampleSource({ codec: audioCodec, bitrate: bitrateAudio }) : undefined;
+    const audio = packets ?? native ?? samples!;
+    out = new Output({ format,
       target: new StreamTarget(writable, { chunked: true, chunkSize: 1024 * 1024 }) });
     out.addVideoTrack(video, { frameRate: fps });
     out.addAudioTrack(audio);
@@ -62,20 +78,33 @@ export async function muxOfflineVideo(options: Options) {
     const abort = () => { void active.cancel().catch(() => undefined); };
     signal.addEventListener("abort", abort, { once: true });
     const frameInput = new VideoSampleSink(sourceVideo);
-    const audioInput = new EncodedPacketSink(sourceAudio);
     const durationTicks = Math.ceil(duration * fps);
     const total = Math.min(frameCount, durationTicks);
     if (total !== frameCount) throw new Error("A pose contém quadros além do final da mídia.");
-    const size = Math.round(Math.min(width, height) * .34);
-    const pad = Math.round(Math.min(width, height) * .027);
-    const left = position.endsWith("left") ? pad : width - size - pad;
-    const top = position.startsWith("top") ? pad : height - size - pad;
+    const { x: left, y: top, size } = avatarPlacementBox(placement, width, height);
     let audioPackets = 0, framesWritten = 0;
     const copyAudio = async () => {
-      for await (const packet of audioInput.packets()) {
-        signal.throwIfAborted();
-        await audio.add(packet, audioPackets === 0 ? { decoderConfig: audioConfig } : undefined);
-        audioPackets++;
+      if (packets) {
+        for await (const packet of new EncodedPacketSink(sourceAudio).packets()) {
+          signal.throwIfAborted();
+          await packets.add(packet, audioPackets === 0 && audioConfig ? { decoderConfig: audioConfig } : undefined);
+          audioPackets++;
+        }
+      } else if (native) {
+        const decoded = await decodeBrowserAudio(input, audioConfigForEncode.sampleRate, signal);
+        for (let offset = 0; offset < decoded.length; offset += decoded.sampleRate) {
+          signal.throwIfAborted();
+          const length = Math.min(decoded.sampleRate, decoded.length - offset);
+          const chunk = new AudioBuffer({ length, numberOfChannels: decoded.numberOfChannels, sampleRate: decoded.sampleRate });
+          for (let c = 0; c < decoded.numberOfChannels; c++) chunk.getChannelData(c).set(decoded.getChannelData(c).subarray(offset, offset + length));
+          await native.add(chunk);
+          audioPackets++;
+        }
+      } else if (samples) {
+        for await (const sample of new AudioSampleSink(sourceAudio).samples()) {
+          try { signal.throwIfAborted(); await samples.add(sample); audioPackets++; }
+          finally { sample.close(); }
+        }
       }
       audio.close();
     };
