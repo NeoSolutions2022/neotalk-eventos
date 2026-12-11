@@ -29,7 +29,6 @@ class FakeRequest:
 class VideoExportTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.user = Mock(id=uuid4())
-        video._recent.clear()
         video._inflight.clear()
 
     async def test_accepts_canonical_wav_and_delivers_once(self):
@@ -106,15 +105,8 @@ class VideoExportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(error.exception.status_code, 429)
         self.assertFalse(video._inflight)
 
-    async def test_hourly_limit_and_reset(self):
-        with patch.object(video, "_CALLS_PER_HOUR", 1):
-            with patch.object(video.time, "monotonic", return_value=100):
-                with video.processing_slot(self.user.id):
-                    pass
-                with self.assertRaises(HTTPException) as error:
-                    with video.processing_slot(self.user.id):
-                        pass
-                self.assertEqual(error.exception.status_code, 429)
-            with patch.object(video.time, "monotonic", return_value=3701):
-                with video.processing_slot(self.user.id):
-                    pass
+    async def test_sequential_operations_do_not_have_an_hourly_quota(self):
+        for _ in range(400):
+            with video.processing_slot(self.user.id):
+                self.assertIn(self.user.id, video._inflight)
+        self.assertFalse(video._inflight)

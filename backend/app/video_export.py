@@ -1,9 +1,6 @@
 import re
 import struct
-import time
-from collections import deque
 from contextlib import contextmanager
-from math import ceil
 from uuid import UUID
 
 import asyncpg
@@ -22,9 +19,6 @@ WAV_HEADER = 44
 WAV_LIMIT = WAV_HEADER + 10 * 16_000 * 2
 TEXT_LIMIT = 16 * 1024
 _INFLIGHT_LIMIT = 2
-_CALLS_PER_HOUR = 360
-_ACCOUNT_LIMIT = 2048
-_recent: dict[UUID, deque[float]] = {}
 _inflight: set[UUID] = set()
 
 
@@ -35,19 +29,6 @@ def processing_slot(user_id: UUID):
     if user_id in _inflight or len(_inflight) >= _INFLIGHT_LIMIT:
         raise HTTPException(status_code=429, detail="A tradução de vídeos está ocupada. Aguarde e tente novamente.",
                             headers={"Retry-After": "5"})
-    now = time.monotonic()
-    for key in list(_recent):
-        if _recent[key][-1] <= now - 3600:
-            del _recent[key]
-    if user_id not in _recent and len(_recent) >= _ACCOUNT_LIMIT:
-        raise HTTPException(status_code=429, detail="O limite temporário de traduções de vídeo foi atingido.")
-    calls = _recent.setdefault(user_id, deque())
-    while calls and calls[0] <= now - 3600:
-        calls.popleft()
-    if len(calls) >= _CALLS_PER_HOUR:
-        raise HTTPException(status_code=429, detail="O limite de trechos por hora foi atingido.",
-                            headers={"Retry-After": str(ceil(calls[0] + 3600 - now))})
-    calls.append(now)
     _inflight.add(user_id)
     try:
         yield
