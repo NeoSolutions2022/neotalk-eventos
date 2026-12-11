@@ -1,4 +1,4 @@
-import { avatarPlacementBox, type AvatarPlacement } from "./videoAvatarPlacement";
+import { avatarPlacementBox, fitVideoFrame, type AvatarPlacement } from "./videoAvatarPlacement";
 
 type ExportReply = {
   requestId: string; type: string; error?: string; buffer?: ArrayBuffer; bitmap?: ImageBitmap;
@@ -49,17 +49,12 @@ export function exportMimeType() {
     .find((mime) => MediaRecorder.isTypeSupported(mime)) || "";
 }
 
-function outputSize(width: number, height: number) {
-  const scale = Math.min(1, 1920 / Math.max(width, height), 1080 / Math.min(width, height));
-  return [Math.max(2, Math.floor(width * scale / 2) * 2), Math.max(2, Math.floor(height * scale / 2) * 2)] as const;
-}
-
 export async function composeVideo({ video, canvas, audio, widget, signal, placement, fps, onProgress }: CompositionOptions) {
   const mime = exportMimeType();
   if (!mime) throw new Error("Este navegador não consegue exportar o vídeo. Use Chrome, Edge ou Brave atualizado no computador.");
   if (audio.state !== "running") throw new Error("O navegador bloqueou o áudio. Clique em Traduzir vídeo para tentar novamente.");
   signal.throwIfAborted();
-  const [width, height] = outputSize(video.videoWidth, video.videoHeight);
+  const [width, height] = fitVideoFrame(video.videoWidth, video.videoHeight);
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext("2d", { alpha: false });

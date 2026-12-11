@@ -317,6 +317,7 @@ export default function AutomaticVideoStudio() {
           onChange={(event) => selectFile(event.target.files?.[0] ?? null)} />
       </label>
       {dimensions && !busy && !output && <>
+        <p className="video-studio-note">{dimensions.width === dimensions.height ? "Quadrado" : dimensions.width < dimensions.height ? "Vertical" : "Horizontal"} · {dimensions.width} × {dimensions.height}. A orientação é mantida no vídeo final.</p>
         <p className="video-studio-note">Arraste a Lia na prévia. Para redimensionar, puxe o canto inferior direito da caixa.</p>
         <label>Tamanho da Lia<input type="range" min="12" max="100" value={Math.round(placement.size * 100)}
           onChange={(event) => setPlacement({ ...placement, size: Number(event.target.value) / 100 })} /></label>

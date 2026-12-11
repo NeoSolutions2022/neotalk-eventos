@@ -4,7 +4,7 @@ import {
   VideoSampleSink, canEncodeAudio, canEncodeVideo,
   type StreamTargetChunk,
 } from "mediabunny";
-import { avatarPlacementBox, DEFAULT_AVATAR_PLACEMENT, type AvatarPlacement } from "./videoAvatarPlacement";
+import { avatarPlacementBox, DEFAULT_AVATAR_PLACEMENT, fitVideoFrame, type AvatarPlacement } from "./videoAvatarPlacement";
 import { decodeBrowserAudio } from "./videoBrowserAudio";
 
 type Options = {
@@ -45,9 +45,8 @@ export async function muxOfflineVideo(options: Options) {
       || Math.abs(frameCount / fps - duration) > 1 / fps + .001) {
       throw new Error("A duração ou o início das faixas não corresponde à pose do vídeo.");
     }
-    const scale = Math.min(1, maxWidth / Math.max(sourceWidth, sourceHeight), 1080 / Math.min(sourceWidth, sourceHeight));
-    const width = Math.max(2, Math.floor(sourceWidth * scale / 2) * 2);
-    const height = Math.max(2, Math.floor(sourceHeight * scale / 2) * 2);
+    // The track exposes upright dimensions and VideoSample.draw applies the rotation.
+    const [width, height] = fitVideoFrame(sourceWidth, sourceHeight, maxWidth);
     const bitrate = width * height > 1_000_000 ? 5_000_000 : 2_500_000;
     if (!await canEncodeVideo("avc", { width, height, bitrate })) throw new Error("Este navegador não consegue codificar MP4.");
     canvas.width = width;
