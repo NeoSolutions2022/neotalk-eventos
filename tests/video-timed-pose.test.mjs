@@ -44,6 +44,12 @@ test("rejects a short or over-fast cue before mutation and permits replacing it"
   assert.equal(result.at(-1), 23);
 });
 
+test("joins bounded API blocks in one cue in order, even with repeated source frame IDs", () => {
+  const builder = createTimedPoseBuilder({ durationMs: 1000, fps: 10 });
+  builder.append({ startMs: 0, endMs: 1000, fps: 10, pose: [pose(10, 20), pose(30, 40)] });
+  assert.deepEqual(positions(builder.finish().pose), [10, 10, 20, 20, 20, 30, 30, 30, 40, 40]);
+});
+
 test("enforces byte and duration caps and rejects malformed or empty input", () => {
   assert.throws(() => createTimedPoseBuilder({ durationMs: VIDEO_POSE_MAX_DURATION_MS + 1 }), /duração/);
   assert.throws(() => createTimedPoseBuilder({ durationMs: 1000, maxBytes: VIDEO_POSE_MAX_BYTES + 1 }), /Configuração/);

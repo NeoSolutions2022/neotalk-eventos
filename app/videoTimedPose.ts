@@ -11,7 +11,7 @@ export const VIDEO_POSE_MAX_RATE = 1.8;
 export type TimedPoseCue = {
   startMs: number;
   endMs: number;
-  pose: ArrayBuffer;
+  pose: ArrayBuffer | readonly ArrayBuffer[];
   /** FPS reported by the pose service. Defaults to 24. */
   fps?: number;
 };
@@ -156,7 +156,18 @@ export function createTimedPoseBuilder({
       if (slots < Math.max(2, Math.ceil(fps / 2))) {
         throw new Error(`O trecho em ${(startMs / 1000).toFixed(1)} s é curto demais para sinalizar com clareza.`);
       }
-      const frames = parse(pose, signal);
+      const parts = pose instanceof ArrayBuffer ? [pose] : pose;
+      if (parts.reduce((sum, part) => sum + part.byteLength, 0) > 64 * 1024 * 1024) {
+        throw new Error("Os blocos da pose excedem a memória reservada para um trecho.");
+      }
+      const frames: Frame[] = [];
+      for (const part of parts) {
+        for (const frame of parse(part, signal)) {
+          frames.push(frame);
+          if (frames.length > frameLimit) throw new Error("Os blocos da pose excedem o limite de quadros do trecho.");
+        }
+      }
+      if (frames.length < 2) throw new Error("O trecho está sem quadros de pose.");
       const speed = (frames.length - 1) * fps / ((slots - 1) * sourceFps);
       if (speed > VIDEO_POSE_MAX_RATE) {
         throw new Error(`A sinalização em ${(startMs / 1000).toFixed(1)} s não cabe no tempo da fala sem acelerar demais. Revise o trecho antes de exportar.`);

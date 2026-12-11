@@ -5,7 +5,7 @@ import { useScreenWakeLock } from "./useScreenWakeLock";
 import { composeVideo, exportMimeType, ExportWidget, Position } from "./videoComposition";
 import { prepareVideoPcm, prepareVideoTranslation, VIDEO_MAX_BYTES, VIDEO_MAX_SECONDS } from "./videoPreparation";
 import { createTimedPoseBuilder } from "./videoTimedPose";
-import { verifyVideoPoseCoverage } from "./videoPoseCoverage";
+import { planVideoPoseBatches, PREVALIDATED_POSE_PREFIX, verifyVideoPoseCoverage } from "./videoPoseCoverage";
 
 const widgetBase = process.env.NEXT_PUBLIC_AVATAR_WIDGET_URL || "https://infra-avatar3d-oficial.k3p3ex.easypanel.host/widget";
 const widgetOrigin = new URL(widgetBase).origin;
@@ -158,23 +158,38 @@ export default function AutomaticVideoStudio() {
         if (!cue.gloss.trim()) {
           throw new Error(`Trecho ${clock(cue.start)}: não foi possível traduzir nem soletrar a fala. Nenhum vídeo incompleto foi exportado.`);
         }
-        setStatus(`Preparando a sinalização · ${loaded + 1}/${cues.length}`);
-        const result = await widget.request("fetch-pose", { phrase: cue.gloss.trim() }, [], 120_000);
-        if (!(result.buffer instanceof ArrayBuffer) || !Number.isFinite(result.fps) || !result.words?.length) {
-          throw new Error(`O catálogo não entregou uma pose completa em ${clock(cue.start)}. Nenhum vídeo incompleto foi exportado.`);
-        }
-        const coverage = verifyVideoPoseCoverage(cue.glosses, result.words);
-        if (!coverage.complete) {
-          throw new Error(`Trecho ${clock(cue.start)}: a API não confirmou todos os sinais ou letras solicitados. Nenhum vídeo incompleto foi exportado.`);
+        const batches = planVideoPoseBatches(cue.glosses);
+        const parts: ArrayBuffer[] = [];
+        let fps: number | undefined, spelled = 0, bytes = 0;
+        for (const [index, batch] of batches.entries()) {
+          signal.throwIfAborted();
+          setStatus(`Preparando a sinalização · ${loaded + 1}/${cues.length} · bloco ${index + 1}/${batches.length}`);
+          try {
+            const result = await widget.request("fetch-pose", { phrase: PREVALIDATED_POSE_PREFIX + batch.join(" ") }, [], 120_000);
+            if (!(result.buffer instanceof ArrayBuffer) || typeof result.fps !== "number" || !Number.isFinite(result.fps)
+                || (fps !== undefined && fps !== result.fps) || !result.words?.length) {
+              throw new Error("O catálogo não entregou uma pose completa com quadros compatíveis.");
+            }
+            const coverage = verifyVideoPoseCoverage(batch, result.words);
+            if (!coverage.complete) throw new Error("A API não confirmou todos os sinais ou letras solicitados.");
+            bytes += result.buffer.byteLength;
+            if (bytes > 64 * 1024 * 1024) throw new Error("O trecho excede a memória reservada para as poses.");
+            parts.push(result.buffer);
+            spelled += coverage.spelled;
+            fps = result.fps;
+          } catch (error) {
+            signal.throwIfAborted();
+            throw new Error(`Trecho ${clock(cue.start)}, bloco ${index + 1}/${batches.length}: ${error instanceof Error ? error.message : "pose indisponível"} Nenhum vídeo incompleto foi exportado.`, { cause: error });
+          }
         }
         try {
           builder.append({ startMs: Math.round(cue.start * 1000), endMs: Math.min(durationMs, Math.round(cue.end * 1000)),
-            pose: result.buffer, fps: result.fps }, signal);
+            pose: parts, fps }, signal);
         } catch (error) {
           if (signal.aborted) throw error;
           throw new Error(`Trecho ${clock(cue.start)}: ${error instanceof Error ? error.message : "não foi possível encaixar a sinalização."}`);
         }
-        if (coverage.spelled) issues.push({ ...cue, reason: `${coverage.spelled} termo(s) executado(s) em datilologia.` });
+        if (spelled) issues.push({ ...cue, reason: `${spelled} termo(s) executado(s) em datilologia.` });
         setProgress(44 + 23 * ++loaded / cues.length);
       }
       setStatus("Carregando a sinalização completa na Lia…");
