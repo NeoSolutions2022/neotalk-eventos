@@ -136,6 +136,23 @@ class TranslateToGlossesTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         services.invalidate_agent_context_cache()
 
+    async def test_video_model_is_independent_of_live_translation(self) -> None:
+        reply = FakeResponse(response_payload('{"glosses":["CASA"],"missing_concepts":[],"reasoning_summary":""}'))
+        client = FakeAsyncClient([reply, reply])
+        with (
+            patch.object(services, "OPENAI_API_KEY", "test-key"),
+            patch.object(services, "OPENAI_MODEL", "test-live"),
+            patch.object(services, "OPENAI_VIDEO_MODEL", "test-video"),
+            patch.object(services, "OPENAI_REASONING_EFFORT", "minimal"),
+            patch.object(services, "OPENAI_VIDEO_REASONING_EFFORT", "low"),
+            patch.object(services.httpx, "AsyncClient", return_value=client),
+        ):
+            pool = FakePool()
+            video = await services.translate_to_glosses(pool, "Casa", video_export=True)
+            live = await services.translate_to_glosses(pool, "Casa")
+        self.assertEqual([video["model"], live["model"]], ["test-video", "test-live"])
+        self.assertEqual([request["reasoning"]["effort"] for request in client.requests], ["low", "minimal"])
+
     async def test_missing_concepts_use_same_request_and_do_not_pollute_glosses(self) -> None:
         client = FakeAsyncClient([FakeResponse({"id": "gap-test", **response_payload(json.dumps({
             "glosses": ["CASA"], "reasoning_summary": "Conceito ausente.",

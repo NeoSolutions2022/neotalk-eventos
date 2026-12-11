@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import ssl
@@ -40,6 +41,8 @@ NEOTALK_VIDEO_STATUS_PATH = _video_path(
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5-mini")
+OPENAI_VIDEO_MODEL = os.getenv("OPENAI_VIDEO_MODEL", "gpt-5.4-mini").strip() or "gpt-5.4-mini"
+OPENAI_VIDEO_REASONING_EFFORT = os.getenv("OPENAI_VIDEO_REASONING_EFFORT", "low").strip().lower()
 OPENAI_TRANSCRIBE_MODEL = os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 OPENAI_MAX_OUTPUT_TOKENS = int(os.getenv("OPENAI_MAX_OUTPUT_TOKENS", "2500"))
 OPENAI_RETRY_MAX_OUTPUT_TOKENS = int(os.getenv("OPENAI_RETRY_MAX_OUTPUT_TOKENS", "5000"))
@@ -80,6 +83,7 @@ def integration_status() -> dict:
         "neotalk_configured": bool(NEOTALK_API_KEY and NEOTALK_API_BASE_URL),
         "openai_configured": bool(OPENAI_API_KEY),
         "openai_model": OPENAI_MODEL,
+        "openai_video_model": OPENAI_VIDEO_MODEL,
         "openai_transcribe_model": OPENAI_TRANSCRIBE_MODEL,
         "agent_context_cache_ttl_seconds": AGENT_CONTEXT_CACHE_TTL_SECONDS,
         "video_submit_path": NEOTALK_VIDEO_SUBMIT_PATH,
@@ -267,7 +271,7 @@ async def translate_to_glosses(
             "Use a grafia presente na fala e não invente fatos, nomes ou números."
         )
     body = {
-        "model": OPENAI_MODEL,
+        "model": OPENAI_VIDEO_MODEL if video_export else OPENAI_MODEL,
         "instructions": instructions,
         "input": json.dumps({"texto_pt": text, "referencias_catalogo": context.lookup.hints(text)}, ensure_ascii=False),
         "store": False,
@@ -291,8 +295,9 @@ async def translate_to_glosses(
             }
         },
     }
-    if OPENAI_REASONING_EFFORT:
-        body["reasoning"] = {"effort": OPENAI_REASONING_EFFORT}
+    reasoning_effort = OPENAI_VIDEO_REASONING_EFFORT if video_export else OPENAI_REASONING_EFFORT
+    if reasoning_effort:
+        body["reasoning"] = {"effort": reasoning_effort}
     started = time.perf_counter()
     response_payload: dict | None = None
     result: dict | None = None
@@ -308,6 +313,17 @@ async def translate_to_glosses(
                 json={**body, "max_output_tokens": max_output_tokens},
             )
             if response.status_code >= 400:
+                if video_export:
+                    try:
+                        code = response.json().get("error", {}).get("code")
+                    except (ValueError, AttributeError, TypeError):
+                        code = None
+                    code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", code) else "unknown"
+                    logging.getLogger("uvicorn.error").warning(
+                        "video_translate upstream_http=%s error_code=%s model=%s", response.status_code, code, body["model"],
+                    )
+                    if code == "model_not_found":
+                        raise HTTPException(status_code=424, detail="O modelo de tradução de vídeos não está disponível para a conta da plataforma.")
                 raise HTTPException(status_code=502, detail=_openai_error_message(response))
             try:
                 response_payload = response.json()
@@ -351,7 +367,7 @@ async def translate_to_glosses(
         "reasoning_summary": result.get("reasoning_summary", ""),
         "prompt_id": context.prompt["id"],
         "prompt_version": context.prompt["version"],
-        "model": OPENAI_MODEL,
+        "model": body["model"],
         "openai_response_id": response_payload.get("id"),
         "agent_latency_ms": latency_ms,
         "context_cache_hit": context_cache_hit,
