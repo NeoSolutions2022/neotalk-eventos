@@ -32,16 +32,27 @@ test("rounds absolute boundaries, preserves endpoints and holds silence", () => 
   assert.match(value, /Left Wrist: 50 0 0 1/);
 });
 
-test("rejects a short or over-fast cue before mutation and permits replacing it", () => {
+test("rejects a short or overlapping cue and permits replacing it", () => {
   const builder = createTimedPoseBuilder({ durationMs: 2000, fps: 10 });
   assert.throws(() => builder.append({ startMs: 0, endMs: 200, pose: pose(0, 1) }), /curto demais/);
-  assert.throws(() => builder.append({ startMs: 0, endMs: 1000, fps: 10, pose: pose(...Array.from({ length: 24 }, (_, i) => i)) }), /acelerar demais/);
   builder.append({ startMs: 0, endMs: 1000, fps: 24, pose: pose(...Array.from({ length: 24 }, (_, i) => i)) });
   assert.throws(() => builder.append({ startMs: 999, endMs: 2000, pose: pose(0, 1) }), /em ordem/);
   const result = positions(builder.finish().pose);
   assert.equal(result[0], 0);
   assert.equal(result[9], 23);
   assert.equal(result.at(-1), 23);
+});
+
+test("fits a cue requiring more than 1.8× without changing the output timeline", () => {
+  const builder = createTimedPoseBuilder({ durationMs: 2000, fps: 24 });
+  builder.append({ startMs: 500, endMs: 1500, fps: 24, pose: pose(...Array.from({ length: 96 }, (_, i) => i)) });
+  const output = builder.finish();
+  const values = positions(output.pose);
+  assert.equal(output.frameCount, 48);
+  assert.equal(values[12], 0);
+  assert.equal(values[35], 95);
+  assert.equal(values[47], 95);
+  assert.ok(values.slice(13, 36).every((value, i) => value > values[i + 12]));
 });
 
 test("joins bounded API blocks in one cue in order, even with repeated source frame IDs", () => {

@@ -6,7 +6,6 @@ export const VIDEO_POSE_MAX_CUE_BYTES = 20 * 1024 * 1024;
 // The final ArrayBuffer briefly coexists with its encoded chunks. Be conservative
 // about exposing this feature on low-memory clients, even below this byte limit.
 export const VIDEO_POSE_MAX_BYTES = 128 * 1024 * 1024;
-export const VIDEO_POSE_MAX_RATE = 1.8;
 
 export type TimedPoseCue = {
   startMs: number;
@@ -168,10 +167,8 @@ export function createTimedPoseBuilder({
         }
       }
       if (frames.length < 2) throw new Error("O trecho está sem quadros de pose.");
-      const speed = (frames.length - 1) * fps / ((slots - 1) * sourceFps);
-      if (speed > VIDEO_POSE_MAX_RATE) {
-        throw new Error(`A sinalização em ${(startMs / 1000).toFixed(1)} s não cabe no tempo da fala sem acelerar demais. Revise o trecho antes de exportar.`);
-      }
+      // Fit motion to the video's existing timeline, even when the cue needs
+      // more than 1.8× speed. The export does not retime the source audio.
       writeFrames(end, (i) => i < start ? lastFrame ?? frames[0]
         : frames[Math.round((i - start) * (frames.length - 1) / (slots - 1))], signal);
       previousEndMs = endMs;
