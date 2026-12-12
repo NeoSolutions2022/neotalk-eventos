@@ -6,7 +6,7 @@ import { composeVideo, exportMimeType, ExportWidget } from "./videoComposition";
 import { avatarPlacementBox, DEFAULT_AVATAR_PLACEMENT, type AvatarPlacement } from "./videoAvatarPlacement";
 import { prepareVideoPcm, prepareVideoTranslation, VIDEO_MAX_BYTES, VIDEO_MAX_SECONDS } from "./videoPreparation";
 import { createTimedPoseBuilder } from "./videoTimedPose";
-import { planVideoPoseBatches, PREVALIDATED_POSE_PREFIX, verifyVideoPoseCoverage } from "./videoPoseCoverage";
+import { loadVideoPoseBatch, planVideoPoseBatches, PREVALIDATED_POSE_PREFIX, verifyVideoPoseCoverage } from "./videoPoseCoverage";
 
 const widgetBase = process.env.NEXT_PUBLIC_AVATAR_WIDGET_URL || "https://infra-avatar3d-oficial.k3p3ex.easypanel.host/widget";
 const widgetOrigin = new URL(widgetBase).origin;
@@ -222,20 +222,29 @@ export default function AutomaticVideoStudio() {
         let fps: number | undefined, spelled = 0, bytes = 0;
         for (const [index, batch] of batches.entries()) {
           signal.throwIfAborted();
-          setStatus(`Preparando a sinalização · ${loaded + 1}/${cues.length} · bloco ${index + 1}/${batches.length}`);
+          const status = `Preparando a sinalização · ${loaded + 1}/${cues.length} · bloco ${index + 1}/${batches.length}`;
+          setStatus(status);
           try {
-            const result = await widget.request("fetch-pose", { phrase: PREVALIDATED_POSE_PREFIX + batch.join(" ") }, [], 120_000);
-            if (!(result.buffer instanceof ArrayBuffer) || typeof result.fps !== "number" || !Number.isFinite(result.fps)
-                || (fps !== undefined && fps !== result.fps) || !result.words?.length) {
-              throw new Error("O catálogo não entregou uma pose completa com quadros compatíveis.");
+            let attempts = 0;
+            const results = await loadVideoPoseBatch(batch, async (labels) => {
+              if (attempts++) setStatus(`${status} · recuperando poses`);
+              const result = await widget.request("fetch-pose", { phrase: PREVALIDATED_POSE_PREFIX + labels.join(" ") }, [], 120_000);
+              if (!(result.buffer instanceof ArrayBuffer) || typeof result.fps !== "number" || !Number.isFinite(result.fps)
+                  || !result.words?.length) {
+                throw new Error("O catálogo não entregou uma pose completa com quadros compatíveis.");
+              }
+              const coverage = verifyVideoPoseCoverage(labels, result.words);
+              if (!coverage.complete) throw new Error("A API não confirmou todos os sinais ou letras solicitados.");
+              bytes += result.buffer.byteLength;
+              if (bytes > 64 * 1024 * 1024) throw new Error("O trecho excede a memória reservada para as poses.");
+              return { buffer: result.buffer, fps: result.fps, spelled: coverage.spelled };
+            }, signal);
+            for (const result of results) {
+              if (fps !== undefined && fps !== result.fps) throw new Error("O catálogo entregou poses com quadros incompatíveis.");
+              parts.push(result.buffer);
+              spelled += result.spelled;
+              fps = result.fps;
             }
-            const coverage = verifyVideoPoseCoverage(batch, result.words);
-            if (!coverage.complete) throw new Error("A API não confirmou todos os sinais ou letras solicitados.");
-            bytes += result.buffer.byteLength;
-            if (bytes > 64 * 1024 * 1024) throw new Error("O trecho excede a memória reservada para as poses.");
-            parts.push(result.buffer);
-            spelled += coverage.spelled;
-            fps = result.fps;
           } catch (error) {
             signal.throwIfAborted();
             throw new Error(`Trecho ${clock(cue.start)}, bloco ${index + 1}/${batches.length}: ${error instanceof Error ? error.message : "pose indisponível"} Nenhum vídeo incompleto foi exportado.`, { cause: error });

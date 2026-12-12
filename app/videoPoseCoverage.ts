@@ -22,6 +22,32 @@ export function planVideoPoseBatches(glosses: readonly string[]): string[][] {
   return batches;
 }
 
+/** Recover a slow block without discarding previous blocks or splitting a spelled word. */
+export async function loadVideoPoseBatch<T>(
+  batch: string[], request: (labels: string[]) => Promise<T>, signal: AbortSignal,
+): Promise<T[]> {
+  signal.throwIfAborted();
+  try {
+    const result = await request(batch);
+    signal.throwIfAborted();
+    return [result];
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof Error) || !/(?:timed?\s*out|timeout|tempo\s+(?:limite|esgotado)|sem resposta|failed to fetch|networkerror|\b(?:502|503|504)\b)/i.test(error.message)) {
+      throw error;
+    }
+    if (batch.length === 1) {
+      const result = await request(batch);
+      signal.throwIfAborted();
+      return [result];
+    }
+    const middle = Math.ceil(batch.length / 2);
+    const before = await loadVideoPoseBatch(batch.slice(0, middle), request, signal);
+    const after = await loadVideoPoseBatch(batch.slice(middle), request, signal);
+    return [...before, ...after];
+  }
+}
+
 /** Match in order, including every letter when the pose API used datilologia. */
 export function verifyVideoPoseCoverage(expected: string[], found: string[]) {
   const actual = found.map(normalize);
