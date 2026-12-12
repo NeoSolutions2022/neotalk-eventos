@@ -7,10 +7,10 @@ export const LONG_VIDEO_MAX_BYTES = 1024 * 1024 * 1024;
 export const LONG_VIDEO_MAX_SECONDS = 720;
 
 export async function renderLongVideo({
-  source, pose, fps, count, canvas, container, widgetUrl, onProgress,
+  source, pose, fps, count, timelineDuration, canvas, container, widgetUrl, onProgress,
   signal, placement,
 }: {
-  source: File; pose: Blob; fps: number; count: number; canvas: HTMLCanvasElement;
+  source: File; pose: Blob; fps: number; count: number; timelineDuration: number; canvas: HTMLCanvasElement;
   container: HTMLElement; widgetUrl: URL; signal: AbortSignal;
   onProgress: (seconds: number) => void; placement: AvatarPlacement;
 }) {
@@ -25,7 +25,7 @@ export async function renderLongVideo({
     const writable = await output.createWritable();
     try {
       await muxOfflineVideo({
-        input: source, writable, canvas, signal, fps, frameCount: count, placement,
+        input: source, writable, canvas, signal, fps, frameCount: count, placement, timelineDuration,
         maxWidth: 1280, renderAvatarFrame: (index) => avatar.frame(index), onProgress: (frames) => onProgress(frames / fps),
       });
     } catch (error) {

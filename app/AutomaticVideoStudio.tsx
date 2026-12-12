@@ -263,7 +263,7 @@ export default function AutomaticVideoStudio() {
         if (!container) throw new Error("A área de exportação em blocos não está disponível.");
         const { pose, fps, frameCount } = builder.finishBlob(signal);
         const result = await (await import("./videoLongExport")).renderLongVideo({
-          source: file, pose, fps, count: frameCount, canvas: renderCanvas, container,
+          source: file, pose, fps, count: frameCount, timelineDuration: duration, canvas: renderCanvas, container,
           widgetUrl: new URL(widgetUrl), signal, placement, onProgress: onRenderProgress,
         });
         removeDiskOutput.current = result.remove;

@@ -13,6 +13,8 @@ type Options = {
   canvas: HTMLCanvasElement | OffscreenCanvas;
   fps: number;
   frameCount: number;
+  /** Source duration used to build the timed pose, including any declared container tail. */
+  timelineDuration?: number;
   /** Must return the exact frame at this index or throw. Caller transfers ownership. */
   renderAvatarFrame: (index: number) => Promise<ImageBitmap>;
   signal: AbortSignal;
@@ -36,13 +38,17 @@ export async function muxOfflineVideo(options: Options) {
       throw new Error("O navegador não consegue ler a imagem ou localizar a faixa de áudio deste arquivo.");
     }
     const directAudio = await sourceAudio.getCodec() === "aac";
-    const [duration, videoStart, audioConfig, sourceWidth, sourceHeight] = await Promise.all([
+    const [trackEnd, videoStart, audioConfig, sourceWidth, sourceHeight] = await Promise.all([
       media.computeDuration(), sourceVideo.getFirstTimestamp(), directAudio ? sourceAudio.getDecoderConfig() : null,
       sourceVideo.getDisplayWidth(), sourceVideo.getDisplayHeight(),
     ]);
+    const duration = options.timelineDuration ?? trackEnd;
+    // WebM can declare an end after its final packet. The video sink holds
+    // the last picture, and the audio pipeline still drains independently.
     if ((directAudio && !audioConfig) || !Number.isFinite(duration) || duration <= 0 || duration > 720
+      || !Number.isFinite(trackEnd) || trackEnd <= 0 || trackEnd > duration + .001
       || Math.abs(videoStart) > 1 / fps
-      || Math.abs(frameCount / fps - duration) > 1 / fps + .001) {
+      || Math.ceil(duration * 1000 * fps / 1000) !== frameCount) {
       throw new Error("A duração ou o início das faixas não corresponde à pose do vídeo.");
     }
     // The track exposes upright dimensions and VideoSample.draw applies the rotation.
@@ -77,9 +83,7 @@ export async function muxOfflineVideo(options: Options) {
     const abort = () => { void active.cancel().catch(() => undefined); };
     signal.addEventListener("abort", abort, { once: true });
     const frameInput = new VideoSampleSink(sourceVideo);
-    const durationTicks = Math.ceil(duration * fps);
-    const total = Math.min(frameCount, durationTicks);
-    if (total !== frameCount) throw new Error("A pose contém quadros além do final da mídia.");
+    const total = frameCount;
     const { x: left, y: top, size } = avatarPlacementBox(placement, width, height);
     let audioPackets = 0, framesWritten = 0;
     const copyAudio = async () => {

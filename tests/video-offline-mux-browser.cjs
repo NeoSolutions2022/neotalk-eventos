@@ -43,6 +43,17 @@ const server = createServer((request, response) => {
         try {
           const source = document.querySelector('#source').files[0];
           const avatar = document.querySelector('#avatar').files[0];
+          const sourceVideo = document.createElement('video');
+          const sourceUrl = URL.createObjectURL(source);
+          let timelineDuration;
+          try {
+            await new Promise((resolve, reject) => {
+              sourceVideo.onloadedmetadata = resolve;
+              sourceVideo.onerror = () => reject(Error('Metadados do vídeo indisponíveis.'));
+              sourceVideo.src = sourceUrl;
+            });
+            timelineDuration = sourceVideo.duration;
+          } finally { URL.revokeObjectURL(sourceUrl); }
           avatarInput = new Input({ source: new BlobSource(avatar), formats: [MP4] });
           const avatarTrack = await avatarInput.getPrimaryVideoTrack();
           samples = new VideoSampleSink(avatarTrack).samples();
@@ -51,7 +62,8 @@ const server = createServer((request, response) => {
           const stream = await handle.createWritable();
           const result = await muxOfflineVideo({
             input: source, writable: stream, maxWidth: ${Number(process.env.VIDEO_OFFLINE_QA_WIDTH) || 1280},
-            canvas: document.createElement('canvas'), fps: 24, frameCount: ${Number(process.env.VIDEO_OFFLINE_QA_FRAMES) || 16748},
+            canvas: document.createElement('canvas'), fps: 24, timelineDuration,
+            frameCount: ${Number(process.env.VIDEO_OFFLINE_QA_FRAMES) || 0} || Math.ceil(timelineDuration * 1000 * 24 / 1000),
             signal: new AbortController().signal,
             onProgress: frames => { window.framesWritten = frames; if (frames % 1200 === 0) console.info('mux progress ' + frames); },
             renderAvatarFrame: async index => {
