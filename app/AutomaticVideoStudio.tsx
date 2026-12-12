@@ -70,6 +70,7 @@ export default function AutomaticVideoStudio() {
   const [widgetKey, setWidgetKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [rendering, setRendering] = useState(false);
+  const [exactRendering, setExactRendering] = useState(false);
   const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
@@ -261,6 +262,7 @@ export default function AutomaticVideoStudio() {
         setProgress(44 + 23 * ++loaded / cues.length);
       }
       setStatus("Carregando a sinalização completa na Lia…");
+      setExactRendering(long);
       setRendering(true);
       const onRenderProgress = (seconds: number) => {
         setProgress(Math.min(99, 68 + 31 * seconds / duration));
@@ -311,6 +313,7 @@ export default function AutomaticVideoStudio() {
         active.current = null;
         setBusy(false);
         setRendering(false);
+        setExactRendering(false);
         setWidgetState("loading");
         setWidgetKey((value) => value + 1);
       }
@@ -359,7 +362,7 @@ export default function AutomaticVideoStudio() {
           } : undefined}
           onPointerDown={(event) => pointerStart(event, false)} onPointerMove={pointerMove}
           onPointerUp={endDrag} onPointerCancel={endDrag} onLostPointerCapture={endDrag}>
-          <iframe className="automatic-video-widget" key={widgetKey} ref={frame} src={widgetUrl} title="Renderizador da Lia" />
+          {!exactRendering && <iframe className="automatic-video-widget" key={widgetKey} ref={frame} src={widgetUrl} title="Renderizador da Lia" />}
           {previewBox && !busy && <>
             <button type="button" className="automatic-video-move" aria-label="Mover a Lia com as setas"
               onKeyDown={(event) => {
@@ -378,7 +381,7 @@ export default function AutomaticVideoStudio() {
       </div>}
       {/* The canvas must be mounted when capture starts; do not display a stale frame. */}
       <canvas ref={canvas} hidden={!rendering} aria-label="Prévia da montagem" />
-      <div ref={exactContainer} aria-label="Captura em blocos" />
+      <div ref={exactContainer} className="automatic-video-capture" aria-label="Captura em blocos" />
       {output && <>
         <video src={output.url} controls playsInline preload="metadata"><track kind="captions" src={output.captionsUrl}
           srcLang="pt-BR" label="Português · transcrição automática" /></video>

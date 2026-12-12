@@ -36,16 +36,22 @@ export function createExactWidgetTimeline({
     const ready = waitUntilExact(frame, widgetUrl, signal);
     frame.src = widgetUrl.href;
     container.append(frame);
+    let phase = "abertura do WebGL";
     try {
       await ready;
       const channel = new ExportWidget(frame, widgetUrl.origin, signal);
       const buffer = await block.pose.arrayBuffer();
+      phase = "carregamento da pose no Unity";
       const info = await channel.request("load", { buffer, fps: block.fps, frameCount: block.frameCount }, [buffer], 60_000);
       if (info.frameCount !== block.frameCount || info.fps !== block.fps) throw new Error("O Unity abriu um bloco de duração diferente.");
+      phase = "ativação da captura quadro a quadro";
       await channel.request("enable-exact", {}, [], 8000);
       return {
         take: async (index) => {
-          const result = await channel.request("exact-frame", { frame: index }, [], 8000);
+          const result = await channel.request("exact-frame", { frame: index }, [], 8000).catch((error) => {
+            signal.throwIfAborted();
+            throw new Error(`A Lia não confirmou a captura do quadro ${block.firstFrame + index + 1}.`, { cause: error });
+          });
           if (!(result.bitmap instanceof ImageBitmap)) throw new Error("O Unity não retornou a imagem do quadro.");
           return { bitmap: result.bitmap, frame: result.frame ?? -1 };
         },
@@ -53,7 +59,8 @@ export function createExactWidgetTimeline({
       };
     } catch (error) {
       frame.remove();
-      throw error;
+      signal.throwIfAborted();
+      throw new Error(`Falha na ${phase} do bloco que começa no quadro ${block.firstFrame + 1}.`, { cause: error });
     }
   }, count, signal);
 }
